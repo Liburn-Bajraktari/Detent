@@ -175,3 +175,20 @@ def test_mute_without_a_keyboard_uses_wpctl():
     with patch.object(AudioSystem, "run", side_effect=wpctl):
         AudioSystem.toggle_mute(SINK, None)
     assert wpctl.set_mute_calls == [["wpctl", "set-mute", SINK, "toggle"]]
+
+
+def test_soundboard_loopback_follows_the_default_output():
+    """Hearing the soundboard moves to the new default output; an unchanged one is left be."""
+    from unittest.mock import patch
+    import server
+    mods = "41\tmodule-loopback\tsource=Dashboard-Soundboard.monitor sink=old_sink sink_dont_move=1\t\n"
+    for default, expect in (("new_sink", [["pactl", "unload-module", "41"], "load new_sink"]),
+                            ("old_sink", [])):
+        ran = []
+        def out(cmd, **_):
+            return (mods if "modules" in cmd else default + "\n").encode()
+        def run(cmd, **_):
+            ran.append("load " + cmd[4].split("=")[1] if cmd[1] == "load-module" else cmd)
+        with patch("subprocess.check_output", out), patch("subprocess.run", run):
+            server._toggle_feedback(True)
+        assert ran == expect

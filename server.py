@@ -1117,6 +1117,7 @@ async def hardware_loop():
     last_sys_data_payload = {}
     is_linux = sys.platform.startswith("linux")
     spotify_reread = False   # a key was pressed while a Web API read was in flight
+    feedback_dev   = None    # the output the soundboard's loopback was last pointed at
 
     while True:
         if not ws_manager.has_clients():
@@ -1181,6 +1182,11 @@ async def hardware_loop():
                 "mic": audio_data["mic"],
                 "active_dev": audio_data["active_sink_name"],
             }
+            # The default output changed (here or from a screen): the soundboard follows it.
+            if is_linux and audio_cache["active_dev"] != feedback_dev:
+                feedback_dev = audio_cache["active_dev"]
+                if config.get("soundboard_feedback", True):
+                    await asyncio.to_thread(_toggle_feedback, True)
             # Windows polls levels without get_state(); ordered by when this poll began.
             AudioSystem.remember("@DEFAULT_AUDIO_SINK@", audio_data["spk"], curr)
             AudioSystem.remember("@DEFAULT_AUDIO_SOURCE@", audio_data["mic"], curr)
@@ -2931,21 +2937,26 @@ async def _ws_set_sb_volume(client: Client, msg: dict) -> None:
 
 
 def _toggle_feedback(enable: bool):
+    """The loopback that lets you hear the soundboard: on the default output, or none.
+    Called again when the default output changes, so it moves with it."""
     try:
         mods_out = subprocess.check_output(["pactl", "list", "short", "modules"]).decode()
-        if enable:
-            if "source=Dashboard-Soundboard.monitor" not in mods_out:
-                real_sink = subprocess.check_output(["pactl", "get-default-sink"]).decode().strip()
-                subprocess.run(["pactl", "load-module", "module-loopback",
-                                "source=Dashboard-Soundboard.monitor",
-                                f"sink={real_sink}",
-                                "sink_dont_move=1",
-                                "source_dont_move=1"], check=True)
-        else:
-            for line in mods_out.splitlines():
-                if "source=Dashboard-Soundboard.monitor" in line and "module-loopback" in line:
-                    mod_id = line.split()[0]
-                    subprocess.run(["pactl", "unload-module", mod_id], check=True)
+        real_sink = subprocess.check_output(["pactl", "get-default-sink"]).decode().strip() if enable else ""
+        if enable and (not real_sink or "Dashboard" in real_sink):
+            return   # never loop the soundboard into itself
+        kept = False
+        for line in mods_out.splitlines():
+            if "source=Dashboard-Soundboard.monitor" in line and "module-loopback" in line:
+                if enable and not kept and f"sink={real_sink}" in line.split():
+                    kept = True
+                    continue
+                subprocess.run(["pactl", "unload-module", line.split()[0]], check=True)
+        if enable and not kept:
+            subprocess.run(["pactl", "load-module", "module-loopback",
+                            "source=Dashboard-Soundboard.monitor",
+                            f"sink={real_sink}",
+                            "sink_dont_move=1",
+                            "source_dont_move=1"], check=True)
     except Exception as e:
         logger.error(f"Failed to toggle soundboard feedback: {e}")
 
