@@ -6629,6 +6629,19 @@
                     <h3 class="settings-h">Theme</h3>
                     <p class="settings-sub">Applies straight away to every screen connected to this PC.</p>
                     <div id="theme-grid" class="theme-grid" role="radiogroup" aria-label="Theme"></div>
+                    <div class="setting-group">
+                        <div class="setting-row">
+                            <div>
+                                <label class="title" for="cfg-theme-flat">Flat</label>
+                                <label class="desc" for="cfg-theme-flat">Plates and keys drawn flat, with a hairline
+                                    edge and soft shadows, instead of lit hardware. Works with every theme.</label>
+                            </div>
+                            <label class="switch">
+                                <input type="checkbox" id="cfg-theme-flat">
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                    </div>
 
                     <h3 class="settings-h">Now playing</h3>
                     <div class="setting-group">
@@ -8310,13 +8323,15 @@
             const grid = document.getElementById('theme-grid');
             if (!grid || !window.TDTheme) return;
             const current = TDTheme.current();
+            const flat = TDTheme.isFlat(current);
+            document.getElementById('cfg-theme-flat').checked = flat;
             if (grid.dataset.rendered === current) return;
             grid.dataset.rendered = current;
             grid.innerHTML = TDTheme.list().map(t => {
-                const checked = t.id === current;
+                const checked = t.id === TDTheme.preset(current);
                 return `
                     <button class="theme-card" role="radio" aria-checked="${checked}" data-theme-id="${escapeHtml(t.id)}">
-                        <span class="tp" style="${escapeHtml(TDTheme.cssVars(t.id))}">
+                        <span class="tp" style="${escapeHtml(TDTheme.cssVars(TDTheme.flat(t.id, flat)))}">
                             <span class="tp-panel">
                                 <span class="tp-clock">21:47</span>
                                 <span class="tp-line"></span>
@@ -8345,7 +8360,10 @@
 
         document.getElementById('theme-grid').addEventListener('click', (e) => {
             const card = e.target.closest('.theme-card');
-            if (card) chooseTheme(card.dataset.themeId);
+            if (card) chooseTheme(TDTheme.flat(card.dataset.themeId, TDTheme.isFlat(TDTheme.current())));
+        });
+        document.getElementById('cfg-theme-flat').addEventListener('change', (e) => {
+            chooseTheme(TDTheme.flat(TDTheme.current(), e.target.checked));
         });
         document.addEventListener('td-theme-change', renderThemeGrid);
 

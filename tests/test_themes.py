@@ -187,3 +187,11 @@ def test_template_uses_tokens_only():
     functional = re.findall(r"\b(?:rgba?|hsla?)\(", html)
     assert not hex_colours, f"hard-coded hex colours in template: {sorted(set(hex_colours))[:10]}"
     assert not functional, "hard-coded rgb()/hsl() colours in template"
+
+
+def test_flat_material_overrides_known_tokens():
+    """Flat ("<preset>-flat") only restyles tokens every preset already has, and its ids fit set_theme."""
+    unknown = set(REGISTRY["flat"]) - REQUIRED_COLOUR_ROLES - set(REGISTRY["base"])
+    assert not unknown, f"flat sets tokens no theme uses: {sorted(unknown)}"
+    for theme in THEMES:
+        assert re.fullmatch(r"[a-z0-9-]{1,32}", theme["id"] + "-flat")

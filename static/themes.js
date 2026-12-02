@@ -23,6 +23,19 @@
       "classic": "midnight",
       "contrast": "graphite"
     },
+    "flat": {
+      "panel-line": "color-mix(in srgb, var(--text) 7%, transparent)",
+      "key-line": "color-mix(in srgb, var(--text) 6%, transparent)",
+      "panel-line-w": "1px",
+      "key-line-w": "1px",
+      "elev-1": "inset 0 0 0 var(--panel-line-w) var(--panel-line), 0 0.6rem 1.6rem -1.2rem var(--depth)",
+      "elev-2": "inset 0 0 0 var(--key-line-w) var(--key-line)",
+      "elev-press": "inset 0 0 0 var(--key-line-w) var(--key-line), inset 0 0.1rem 0.3rem var(--edge)",
+      "elev-lit": "inset 0 0 0 var(--key-line-w) var(--key-line)",
+      "elev-cap": "inset 0 1px 0 var(--rim), 0 0.12rem 0.4rem var(--depth)",
+      "well-inset": "inset 0 0 0 var(--key-line-w) var(--key-line)",
+      "spring-bounce": "var(--spring)"
+    },
     "base": {
       "pad": "1.25rem",
       "gap": "1.25rem",
@@ -416,13 +429,24 @@
   const byId = new Map(REGISTRY.themes.map(t => [t.id, t]));
   let currentId = null;
 
+  // A saved id is a preset id, plus "-flat" for its flat material
+  // ("graphite-flat"): the server stores and syncs it like any theme id.
+  const FLAT = '-flat';
+  const isFlat = id => typeof id === 'string' && id.endsWith(FLAT);
+
   // Retired ids (a renamed or removed preset) map to their replacement.
   function resolve(id) {
+    if (isFlat(id)) id = id.slice(0, -FLAT.length);
     return byId.get(id) || byId.get(REGISTRY.aliases[id]) || byId.get(REGISTRY.default);
   }
 
+  // Flat: the preset's plates and keys lose their lit gradient and take
+  // REGISTRY.flat's hairlines, soft shadows and springs without overshoot.
   function tokensOf(id) {
-    return { ...REGISTRY.base, ...resolve(id).tokens };
+    const theme = resolve(id);
+    if (!isFlat(id)) return { ...REGISTRY.base, ...theme.tokens };
+    return { ...REGISTRY.base, ...theme.tokens, ...REGISTRY.flat,
+             'surface-top': theme.tokens.surface, 'key-top': theme.tokens['surface-2'] };
   }
 
   function cssVars(id) {
@@ -442,8 +466,9 @@
 
   function apply(id, opts) {
     const theme = resolve(id);
-    if (theme.id === currentId) return theme.id;
-    currentId = theme.id;
+    const full = theme.id + (isFlat(id) ? FLAT : '');
+    if (full === currentId) return full;
+    currentId = full;
 
     // One <style> swap invalidates styles once, instead of ~60 setProperty calls.
     let style = document.getElementById(STYLE_ID);
@@ -452,17 +477,18 @@
       style.id = STYLE_ID;
       document.head.appendChild(style);
     }
-    style.textContent = `:root{${cssVars(theme.id)}color-scheme:${theme.scheme};}`;
+    style.textContent = `:root{${cssVars(full)}color-scheme:${theme.scheme};}`;
 
     const root = document.documentElement;
     root.dataset.theme = theme.id;
     root.dataset.scheme = theme.scheme;
+    root.dataset.material = isFlat(full) ? 'flat' : 'console';
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute('content', theme.tokens.ground);
 
-    if (!opts || opts.persist !== false) writeSaved(theme.id);
-    document.dispatchEvent(new CustomEvent('td-theme-change', { detail: theme.id }));
-    return theme.id;
+    if (!opts || opts.persist !== false) writeSaved(full);
+    document.dispatchEvent(new CustomEvent('td-theme-change', { detail: full }));
+    return full;
   }
 
   // Effects tier. The Linux desktop window is WebKitGTK with GPU compositing
@@ -485,6 +511,9 @@
     list: () => REGISTRY.themes.slice(),
     current: () => currentId,
     defaultId: REGISTRY.default,
+    preset: id => resolve(id).id,
+    isFlat,
+    flat: (id, on) => resolve(id).id + (on ? FLAT : ''),
     tokensOf,
     cssVars,
     ground: id => resolve(id).tokens.ground,

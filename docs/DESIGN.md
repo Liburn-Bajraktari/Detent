@@ -270,6 +270,8 @@ A tablet can show the console for hours. What stays still for long burns in, so:
 | **Amethyst** | Plum-black plates with orchid lights, mint for live and coral for mute. The purple sits in the material and the accent, never as a gradient wash. |
 | **Midnight** | Deep navy plates with cyan lights (the original look, formerly "Classic"). |
 
+**Flat** (Settings → Themes, a switch under the presets) works with every preset: plates and keys lose their lit gradient, rim and lip for a hairline edge, wells are a plain step darker instead of shaded, cast shadows stay soft and only under plates and caps, and springs settle without overshoot. Colours, layout and controls are the preset's own. It is `REGISTRY.flat` in `themes.js` (token overrides; `surface-top` and `key-top` take the preset's `surface` and `surface-2`), saved as the preset id plus `-flat` (`graphite-flat`), so the server stores and syncs it like any theme id.
+
 Retired ids still resolve: `aliases` in the registry maps `classic` to `midnight` and `contrast` (the former High contrast preset) to `graphite`, so a saved config never falls through to an unexpected theme.
 
 ### Adding a preset
