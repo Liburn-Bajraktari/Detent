@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="Touch-friendly FastAPI system dashboard with a PyWebView desktop wrapper"
 arch=('any')
 url="https://github.com/Liburn-Bajraktari/Detent"
-license=('MIT')
+license=('GPL-3.0-or-later')
 depends=(
   'python'
   'python-fastapi'

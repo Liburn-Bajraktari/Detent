@@ -320,6 +320,14 @@ The script first checks that it runs on a clean `main` equal to `origin/main`, t
 - [docs/discord_documentation_links.md](docs/discord_documentation_links.md): Discord RPC and IPC documentation used by `discord_ipc.py`.
 - Contributions are welcome. Read `docs/DESIGN.md` before changing the interface; `tests/test_themes.py` fails on hard-coded colours.
 
+## License
+
+Detent is free software, licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later). See [LICENSE](LICENSE).
+
+Copyright (C) 2026 Liburn Bajraktari
+
+Anyone may use, study, share and change Detent, and changed versions they distribute must stay under the GPL.
+
 ---
 
 <p align="center">
