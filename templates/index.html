@@ -8437,7 +8437,7 @@
 
         // One sparkline sample per server sample: Discord events and fader
         // read-backs also send sys_data, and must not squeeze the minute of history.
-        let lastLoadSeq = null, lastLoadAt = 0;
+        let lastLoadSeq = null, lastLoadAt = 0, loadDirty = false;
         let preDeafenMute = false;
         let osTarget = 'windows';
         let isDiscordConnected = false;
@@ -9682,7 +9682,24 @@
         // screen missed (asleep, in the background, reconnecting) are a gap in the
         // trace, not a join; a sequence that goes back (the server restarted) or a
         // gap of a minute starts the trace over.
-        function setLoad(tile, key, pct, seq = null) {
+        // Samples are kept as they arrive (noteLoad, from the socket); the page
+        // draws them when it renders. Held renders (a dialog, a transition, a busy
+        // window) dropped every sample but the last, and each drop broke the trace.
+        function noteLoad(d) {
+            const fresh = d.load_seq !== undefined
+                ? d.load_seq !== lastLoadSeq
+                : performance.now() - lastLoadAt >= 900;   // servers before load_seq
+            if (!fresh) return;
+            lastLoadSeq = d.load_seq;
+            lastLoadAt = performance.now();
+            const seq = d.load_seq ?? null;
+            pushLoad('cpu', d.cpu, seq);
+            pushLoad('ram', d.ram, seq);
+            if (d.gpu !== null && d.gpu !== '' && d.gpu !== undefined) pushLoad('gpu', d.gpu, seq);
+            loadDirty = true;
+        }
+
+        function pushLoad(key, pct, seq) {
             const v = Math.max(0, Math.min(100, Number(pct) || 0));
             const s = loadState[key] || (loadState[key] = { win: [], state: 0, seq: null });
             const hist = sparkHistory[key];
@@ -9706,6 +9723,12 @@
             const canCrit = !LOAD_NEVER_CRITICAL.has(key);
             s.state = canCrit && (mean >= LOAD_CRITICAL || (s.state === 2 && mean >= LOAD_LEAVE_CRITICAL)) ? 2
                 : mean >= LOAD_HIGH || (s.state >= 1 && mean >= LOAD_LEAVE_HIGH) ? 1 : 0;
+        }
+
+        function drawLoad(tile, key) {
+            const s = loadState[key];
+            const hist = sparkHistory[key];
+            if (!s) return;
             if (tile) {
                 tile.classList.toggle('is-high', s.state === 1);
                 tile.classList.toggle('is-critical', s.state === 2);
@@ -10329,6 +10352,7 @@
                     if (window.TDWow) TDWow.onMessage(msg);
                 }
                 else if (msg.type === 'sys_data') {
+                    noteLoad(d);
                     if (isAnimating) {
                         pendingSysData = d;
                         return;
@@ -11493,19 +11517,14 @@
                     window.setLockOverlay(!!d.pc_locked);
                 }
 
-                // Servers before load_seq: fall back to at most one sample per ~second.
-                const freshLoad = d.load_seq !== undefined
-                    ? d.load_seq !== lastLoadSeq
-                    : performance.now() - lastLoadAt >= 900;
+                const freshLoad = loadDirty;
+                loadDirty = false;
                 if (freshLoad) {
-                    lastLoadSeq = d.load_seq;
-                    lastLoadAt = performance.now();
                     // Whole percentages: steadier to read at a glance than 12.3 / 5 / 12.4.
                     setText(dom.sysCpu, Math.round(d.cpu) + '%');
                     setText(dom.sysRam, Math.round(d.ram) + '%');
-                    const seq = d.load_seq ?? null;
-                    setLoad(dom.sysCpuTile, 'cpu', d.cpu, seq);
-                    setLoad(dom.sysRamTile, 'ram', d.ram, seq);
+                    drawLoad(dom.sysCpuTile, 'cpu');
+                    drawLoad(dom.sysRamTile, 'ram');
                 }
 
                 // Battery widget (handles both new dict and legacy string)
@@ -11518,7 +11537,7 @@
                     setDisplay(gpuRow, 'grid');
                     if (freshLoad) {
                         setText(dom.sysGpu, Math.round(d.gpu) + '%');
-                        setLoad(gpuRow, 'gpu', d.gpu, d.load_seq ?? null);
+                        drawLoad(gpuRow, 'gpu');
                     }
                 } else {
                     setDisplay(gpuRow, 'none');
