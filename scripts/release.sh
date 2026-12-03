@@ -225,15 +225,13 @@ if [ -n "$ADDON_VERSION" ]; then
         exit 1
     fi
 fi
-# Apps from before the rename to Detent fetch TouchDashboard-<tag>.apk by name, and
-# their desktop server offers the first .apk it finds, so that copy goes up first.
-# Drop it once every tablet runs v1.0.1 or newer.
-LEGACY_APK=""
-if [ -n "$APK_FILE" ]; then
-    cp "$APK_FILE" "$ASSET_DIR/"
-    LEGACY_APK="TouchDashboard-$VERSION.apk"
-    cp "$APK_FILE" "$ASSET_DIR/$LEGACY_APK"
-fi
+# Only Detent-<tag>.apk. Android apps from before v1.0.2 download
+# TouchDashboard-<tag>.apk: a desktop on v1.1.2 or newer sends them to v1.1.0,
+# the last release with that name, and older desktops only ever ask them for
+# releases up to v1.1.0 (server.py: APK_BRIDGE_TAG; docs/updates.md).
+# The one old name still published is TouchDashboard-Setup-<tag>.exe, which the
+# windows-app job of .github/workflows/release.yml adds to every release.
+[ -n "$APK_FILE" ] && cp "$APK_FILE" "$ASSET_DIR/"
 (cd "$ASSET_DIR" && sha256sum -- * > SHA256SUMS)
 
 upload_asset "$ASSET_DIR/install.ps1" "text/plain"
@@ -241,7 +239,6 @@ upload_asset "$ASSET_DIR/setup.sh" "text/plain"
 upload_asset "$ASSET_DIR/detent-$VERSION.tar.gz" "application/gzip"
 upload_asset "$ASSET_DIR/detent-$VERSION.zip" "application/zip"
 [ -n "$ADDON_ZIP" ] && upload_asset "$ASSET_DIR/$ADDON_ZIP" "application/zip"
-[ -n "$LEGACY_APK" ] && upload_asset "$ASSET_DIR/$LEGACY_APK" "application/vnd.android.package-archive"
 [ -n "$APK_FILE" ] && upload_asset "$ASSET_DIR/$(basename "$APK_FILE")" "application/vnd.android.package-archive"
 upload_asset "$ASSET_DIR/SHA256SUMS" "text/plain"
 rm -rf "$ASSET_DIR"

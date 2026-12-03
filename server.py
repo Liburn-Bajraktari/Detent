@@ -780,6 +780,17 @@ class Client:
     def is_admin(self) -> bool:
         return self.role == "admin"
 
+    @property
+    def legacy_apk_name(self) -> bool:
+        """An Android app from before v1.0.2, which updates only from
+        TouchDashboard-<tag>.apk: it gets _with_apk_bridge()'s config_sync. An
+        app too old to say its version (before v0.11.12) is one."""
+        if self.role != "device":
+            return False
+        if self.app is None:
+            return self.in_app
+        return _version_key(self.app) < _version_key(DETENT_APK_NAME_SINCE)
+
 
 class ConnectionManager:
     def __init__(self):
@@ -826,10 +837,16 @@ class ConnectionManager:
         if not targets:
             return
         payloads = {role: _dumps(m) for role, m in msgs.items()}
+        # Apps from before v1.0.2 get a config_sync of their own (_with_apk_bridge).
+        bridged = None
+        if "device" in msgs and any(c.legacy_apk_name for c in targets):
+            msg = _with_apk_bridge(msgs["device"])
+            if msg is not msgs["device"]:
+                bridged = _dumps(msg)
 
         async def _send(c: Client):
             try:
-                await c.ws.send_text(payloads[c.role])
+                await c.ws.send_text(bridged if bridged and c.legacy_apk_name else payloads[c.role])
                 return None
             except Exception:
                 return c
@@ -1619,9 +1636,10 @@ async def check_for_updates() -> dict:
                 if not tag or tag == "pre-release" or release.get("draft") or release.get("prerelease"):
                     continue
                     
-                # Find the newest APK asset across recent releases
-                # Releases since the rename to Detent also carry a TouchDashboard-<tag>.apk
-                # copy for older tablets; this one is offered when present.
+                # Find the newest APK asset across recent releases.
+                # v1.0.2 and v1.1.0 also carry a TouchDashboard-<tag>.apk copy, for
+                # apps from before the rename; Detent-<tag>.apk is the one offered.
+                # Those apps get their own address: _with_apk_bridge().
                 if not apk_url_found:
                     apks = [a for a in release.get("assets", []) if a.get("name", "").endswith(".apk")]
                     apks.sort(key=lambda a: not a.get("name", "").startswith("Detent-"))
@@ -2464,6 +2482,34 @@ def _initial_disc() -> dict:
     }
 
 
+# Android apps from before v1.0.2 (the rename to Detent) update themselves only
+# from TouchDashboard-<tag>.apk: their AppUpdater builds that name. Their
+# bundled page takes the tag from update_apk_url only when the file has that
+# name, and otherwise asks for req_apk_version. Releases since v1.1.2 publish
+# only Detent-<tag>.apk, so these apps are told to update to APK_BRIDGE_TAG,
+# the newest release with the old name (the same file as its Detent-v1.1.0.apk).
+# On it they update by the Detent name. docs/updates.md has every version.
+DETENT_APK_NAME_SINCE = "v1.0.2"
+APK_BRIDGE_TAG = "v1.1.0"
+APK_BRIDGE_URL = f"{RELEASE_DOWNLOAD_URL}/{APK_BRIDGE_TAG}/TouchDashboard-{APK_BRIDGE_TAG}.apk"
+
+
+def _version_key(version: str) -> tuple[int, ...]:
+    """"v1.0.2" or "1.0.2" → (1, 0, 2), for comparing; () when it holds no number."""
+    return tuple(int(n) for n in re.findall(r"\d+", version or "")[:3])
+
+
+def _with_apk_bridge(msg: dict) -> dict:
+    """A device's config_sync as an app from before v1.0.2 gets it: required
+    version and download pointing at APK_BRIDGE_TAG while the real required
+    version is newer (and has no TouchDashboard-<tag>.apk). Else msg itself."""
+    data = msg.get("data") or {}
+    if msg.get("type") != "config_sync" or \
+            _version_key(data.get("req_apk_version", "")) <= _version_key(APK_BRIDGE_TAG):
+        return msg
+    return {**msg, "data": {**data, "req_apk_version": APK_BRIDGE_TAG, "update_apk_url": APK_BRIDGE_URL}}
+
+
 def _legacy_update_notice() -> dict:
     """What a tablet app from before pairing gets instead of state.
 
@@ -2655,7 +2701,8 @@ async def _send_initial_state(client: Client) -> None:
     hw = await asyncio.to_thread(AudioSystem.get_hardware_sinks, config.get("audio_names", {}))
     hw = AudioSystem.ordered(hw, config.get("audio_order"))
     syncs = await _config_sync_by_role(_initial_disc(), sinks=hw)
-    await client.ws.send_text(_dumps(syncs[client.role]))
+    sync = syncs[client.role]
+    await client.ws.send_text(_dumps(_with_apk_bridge(sync) if client.legacy_apk_name else sync))
     await _send_wow(client)
 
     if last_weather_data.get("temp") != "--":

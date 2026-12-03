@@ -145,8 +145,10 @@ jobs:
         run: |
           tag="$GITHUB_REF_NAME"
           exe="packaging/windows/Output/Detent-Setup-$tag.exe"
-          # Windows apps from before the rename to Detent update through this name;
-          # drop the copy once every PC runs v1.0.1 or newer.
+          # Kept on purpose, in every release: the frozen Windows app v0.17.0 to
+          # v1.0.1 always updates to the newest release, from this name only, and
+          # nothing it reads can point it elsewhere. Without it such a PC can no
+          # longer update itself (docs/updates.md says when it can go).
           legacy="packaging/windows/Output/TouchDashboard-Setup-$tag.exe"
           cp "$exe" "$legacy"
           # release.sh creates the release and its SHA256SUMS: wait for them (up to 20 min)

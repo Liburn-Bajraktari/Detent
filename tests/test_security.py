@@ -11,10 +11,11 @@ import copy
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -687,6 +688,79 @@ def test_like_key_waits_unlit_while_the_web_api_is_a_track_behind(app, monkeypat
         # Which track the API would like is not known yet: the tap is taken back.
         assert _receive_until(ws, "media_result")["data"] == {"cmd": "like", "ok": False}
     set_liked.assert_not_called()
+
+
+def _old_app_update_tag(installed: str, data: dict) -> str | None:
+    """The release an app from before v1.0.2 updates to on this config_sync, or
+    None: its bundled page (latestAppTag, showApkUpdateIfNeeded at v1.0.1),
+    whose AppUpdater then downloads TouchDashboard-<tag>.apk from it."""
+    def outdated(client: str, required: str) -> bool:
+        return bool(client and required) and server._version_key(client) < server._version_key(required)
+    m = re.search(r"/releases/download/(v\d+\.\d+\.\d+)/TouchDashboard-\1\.apk$", data.get("update_apk_url") or "")
+    latest, required = (m.group(1) if m else None), data.get("req_apk_version") or ""
+    if not outdated(installed, required) and not (latest and outdated(installed, latest)):
+        return None
+    return latest if latest and not outdated(latest, required) else required
+
+
+def test_apps_from_before_the_rename_update_through_the_bridge_release(app, monkeypatch):
+    """Apps before v1.0.2 download only TouchDashboard-<tag>.apk, which releases
+    since v1.1.2 do not carry: they are sent to v1.1.0, the newest release with
+    it. Newer apps and browsers get the real required version and download."""
+    monkeypatch.setattr(server, "check_for_updates", AsyncMock())   # no GitHub check mid-test
+    monkeypatch.setattr(server, "REQUIRED_APK_VERSION", "v1.1.2")
+    detent_url = f"{server.RELEASE_DOWNLOAD_URL}/v1.1.2/Detent-v1.1.2.apk"
+    monkeypatch.setattr(server, "update_apk_url", detent_url)
+    assert server.APK_BRIDGE_URL.endswith("/releases/download/v1.1.0/TouchDashboard-v1.1.0.apk")
+    token = _paired_token("Tablet")
+    tablet = {"origin": "null", "user-agent": TABLET_UA}
+
+    def first_sync(headers, auth):
+        with _peer(app, LAN_PEER), app.websocket_connect(WS_URL, headers=headers) as dev:
+            dev.send_json({"type": "auth", "token": token, **auth})
+            assert dev.receive_json()["type"] == "auth_ok"
+            return _receive_until(dev, "config_sync")["data"]
+
+    # {}: an app too old to say its version (v0.11.1 to v0.11.11)
+    for installed, auth in (("1.0.1", {"app": "1.0.1"}), ("0.11.12", {"app": "0.11.12"}), ("0.11.1", {})):
+        data = first_sync(tablet, auth)
+        assert (data["req_apk_version"], data["update_apk_url"]) == ("v1.1.0", server.APK_BRIDGE_URL), auth
+        assert _old_app_update_tag(installed, data) == "v1.1.0"
+    # Without the bridge the old page would ask v1.1.2 for a file it does not have.
+    assert _old_app_update_tag("1.0.1", {"req_apk_version": "v1.1.2", "update_apk_url": detent_url}) == "v1.1.2"
+    for headers, auth in ((tablet, {"app": "1.0.2"}), (tablet, {"app": "1.1.0"}), (APK_ORIGIN, {})):
+        data = first_sync(headers, auth)
+        assert (data["req_apk_version"], data["update_apk_url"]) == ("v1.1.2", detent_url), auth
+
+
+def test_the_apk_bridge_follows_broadcasts_and_only_while_needed():
+    sent = {}
+
+    class Socket:
+        def __init__(self, name):
+            self.name = name
+
+        async def send_text(self, text):
+            sent[self.name] = json.loads(text)
+
+    clients = [server.Client(Socket("old"), "device", "10.0.0.2", "a", "Old", "1.0.1", True),
+               server.Client(Socket("new"), "device", "10.0.0.3", "b", "New", "1.1.0", True),
+               server.Client(Socket("pc"), "admin", "127.0.0.1")]
+    manager = server.ConnectionManager()
+    for c in clients:
+        manager.add(c)
+    assert [c.legacy_apk_name for c in clients] == [True, False, False]
+
+    def sync(required):
+        return {"type": "config_sync", "data": {"req_apk_version": required, "update_apk_url": "u"}}
+    asyncio.run(manager.broadcast_by_role({"admin": sync("v1.1.2"), "device": sync("v1.1.2")}))
+    assert sent["old"]["data"] == {"req_apk_version": "v1.1.0", "update_apk_url": server.APK_BRIDGE_URL}
+    assert sent["new"]["data"] == sent["pc"]["data"] == {"req_apk_version": "v1.1.2", "update_apk_url": "u"}
+    # A required version the old name still exists for is passed on as it is.
+    assert server._with_apk_bridge(sync("v1.1.0")) == sync("v1.1.0")
+    assert server._with_apk_bridge(sync("v1.0.1")) == sync("v1.0.1")
+    other = {"type": "media_data", "data": {"req_apk_version": "v9.0.0"}}
+    assert server._with_apk_bridge(other) is other
 
 
 def test_paired_devices_show_which_app_a_tablet_runs(app):
