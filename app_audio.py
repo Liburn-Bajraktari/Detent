@@ -497,6 +497,8 @@ def icon_bytes(path: str) -> bytes | None:
     """The icon to send, read again as it is sent: a regular file reached without
     a symlink at its end, at most ICON_MAX_BYTES, a PNG (H14)."""
     try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):     # Windows has no O_NOFOLLOW
+            return None
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
                      | getattr(os, "O_BINARY", 0))
     except OSError:

@@ -148,6 +148,7 @@ def test_the_beacon_does_not_count_while_another_window_is_in_front(procs, monke
     assert fake.beacon() is False
 
 
+@pytest.mark.skipif(not screen.sys.platform.startswith("linux"), reason="/proc is Linux only")
 def test_process_names_come_from_proc():
     import os
     assert screen._process_name(os.getpid()) is not None
