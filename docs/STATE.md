@@ -47,6 +47,16 @@ Nothing is committed; the user commits. Do not delete the audit doc. `AGENTS.md`
 - AUR host keys pinned from `ssh-keyscan`; fingerprints match ArchWiki's as remembered, but the wiki
   refused the automated check: confirm in a browser. The audit's suggested ed25519 key was wrong.
 
+## Released
+- v1.2.0 (2026-12-08, tag at 8fddeeb, with the APK; tablets must update): 9 assets, all OK against
+  SHA256SUMS, Windows installer attached by CI, Codeberg mirror up. publish-aur failed at "Push to
+  AUR" as every tag run does.
+- After the release, CI fixes on main (in the next release): 34c1858 (Windows: /proc test skipped,
+  icons refuse a link via lstat), 1634ad3 (file:// covers via url2pathname). Tests CI green on
+  Linux and Windows at 1634ad3 (Windows: 653 passed, 36 skipped).
+
 ## Next step
-- User review of the diff, then release (`release.sh vX.Y.Z --apk`). The tablet runs a test build
-  labelled v1.1.2; the next release (higher versionCode) replaces it through the app's updater.
+- On the tablet: let the app update itself to v1.2.0 (the test build is labelled 1.1.2), check it
+  stays paired and covers show (Jellium too).
+- Open items above: SHA256SUMS signing key, PKCE, dependency pins, dropping `Origin: null` once
+  no app before v1.2.0 connects.
