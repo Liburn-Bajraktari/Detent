@@ -441,9 +441,9 @@
                 const s = api.settings();
                 el.innerHTML = '<div class="wow-set-grid">'
                     + `<div class="form-group"><label for="wow-raid-pull">Pull timer (seconds, ${PULL[0]}–${PULL[1]})</label>`
-                    + `<input type="number" id="wow-raid-pull" min="${PULL[0]}" max="${PULL[1]}" step="1" value="${s.pull_s}"></div>`
+                    + `<input type="number" id="wow-raid-pull" min="${PULL[0]}" max="${PULL[1]}" step="1" value="${Number(s.pull_s) || 0}"></div>`
                     + `<div class="form-group"><label for="wow-raid-break">Break (minutes, ${BREAK[0]}–${BREAK[1]})</label>`
-                    + `<input type="number" id="wow-raid-break" min="${BREAK[0]}" max="${BREAK[1]}" step="1" value="${s.break_m}"></div></div>`;
+                    + `<input type="number" id="wow-raid-break" min="${BREAK[0]}" max="${BREAK[1]}" step="1" value="${Number(s.break_m) || 0}"></div></div>`;
             },
             collect() {
                 return {

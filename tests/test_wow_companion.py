@@ -436,8 +436,36 @@ def test_without_a_view_of_wow_its_box_is_never_used(game, tmp_path):
     with pytest.raises(CommandError) as e:
         core.sync()
     assert e.value.reason == "no_check"
-    core.run("bw_version")                            # typed into chat instead
+    # Which window is in front cannot be told either: nothing is typed (audit #8)…
+    with pytest.raises(CommandError) as e:
+        core.run("bw_version")
+    assert e.value.reason == "not_front" and pressed == [] and said(game) == []
+    # …unless the PC's user chose to type blind: then into chat, never the box.
+    core.configure({**core.settings(), "type_blind": True})
+    core.run("bw_version")
     assert wow_addons.FOCUS_KEYS not in pressed and said(game) == ["/bwv"]
+
+
+def test_wow_leaving_the_front_mid_exchange_stops_before_paste_or_enter(game, tmp_path):
+    """Audit #10: the beacon may still show while another window took the keyboard."""
+    core, pressed, clip = make(game, tmp_path)
+    core.sync()
+    pressed.clear()
+    win = game.win
+    real_front = win.front
+    checks = {"n": 0}
+
+    def front():
+        checks["n"] += 1
+        return real_front() if checks["n"] <= 2 else False   # the command's check, the focus chord; then gone
+    win.front = front
+    if game.backend == "win":
+        core.screen.front = front
+    with pytest.raises(CommandError) as e:
+        core.run("bw_version")
+    assert e.value.reason == "not_front"
+    assert ("KEY_LEFTCTRL", "KEY_V") not in pressed and ("KEY_ENTER",) not in pressed
+    assert wow_addons.RUN_KEYS not in pressed and said(game) == []
 
 
 def test_once_it_answered_silence_is_reported_not_typed(game, tmp_path):

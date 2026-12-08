@@ -7,12 +7,20 @@ link, so the string stays on the clipboard for you to paste.
 """
 from __future__ import annotations
 
-from wow_addons import AddonModule, Command, Context, KeyGroup, KeyTemplate
+import time
+
+from wow_addons import AddonModule, Command, CommandError, Context, KeyGroup, KeyTemplate
 
 RAIDBOTS_QUICK_SIM = "https://www.raidbots.com/simbot/quick"
+SIM_COOLDOWN_S = 10.0          # one browser tab per press, not a tab storm from a tablet (H20)
+_last_open = [float("-inf")]
 
 
 def _quick_sim(ctx: Context, args: dict) -> None:
+    now = time.monotonic()
+    if now - _last_open[0] < SIM_COOLDOWN_S:
+        raise CommandError("busy")
+    _last_open[0] = now
     ctx.open_url(RAIDBOTS_QUICK_SIM)
 
 

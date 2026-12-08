@@ -24,10 +24,26 @@ CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
 
 
+_sensitive: dict[str, bool] = {}
+
+
+def _wl_copy_sensitive() -> bool:
+    """wl-copy 2.3+ marks a copy sensitive: clipboard managers (Klipper…) then keep
+    it out of their history, as Windows does for every write here (H21)."""
+    if "wl-copy" not in _sensitive:
+        try:
+            out = subprocess.run(["wl-copy", "--help"], capture_output=True, timeout=TIMEOUT_S)
+            _sensitive["wl-copy"] = b"--sensitive" in out.stdout + out.stderr
+        except (OSError, subprocess.SubprocessError):
+            _sensitive["wl-copy"] = False
+    return _sensitive["wl-copy"]
+
+
 def _linux_tools() -> tuple[list[str], list[str]] | None:
     """(copy, paste) commands for this session, or None without a tool."""
     if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy") and shutil.which("wl-paste"):
-        return ["wl-copy", "--type", "text/plain;charset=utf-8"], ["wl-paste", "--no-newline", "--type", "text"]
+        copy = ["wl-copy", *(["--sensitive"] if _wl_copy_sensitive() else []), "--type", "text/plain;charset=utf-8"]
+        return copy, ["wl-paste", "--no-newline", "--type", "text"]
     if shutil.which("xclip"):
         return ["xclip", "-selection", "clipboard", "-in"], ["xclip", "-selection", "clipboard", "-out"]
     return None

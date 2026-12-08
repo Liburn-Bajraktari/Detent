@@ -193,7 +193,12 @@ class WinScreen:
         window cannot be seen (or not freshly enough to let keys through)."""
         def run():
             got = self._read(CELL_PX, BEACON_AGE_S)
-            return None if got is None else find_beacon(*got) is not None
+            if got is None:
+                return None
+            if find_beacon(*got) is None:
+                return False
+            # Painted, but the keyboard is somewhere else: not the box (audit #10).
+            return self._win32().foreground() == self._hwnd
         return self._guarded("read WoW's window", run)
 
     def size(self) -> tuple[int, int] | None:

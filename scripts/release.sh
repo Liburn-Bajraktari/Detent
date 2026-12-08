@@ -20,6 +20,11 @@ fi
 
 VERSION="$1"
 shift
+# Only a vX.Y.Z tag: it is used in file names, git refs and API calls (H25).
+if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Error: the version must look like v1.2.3, not '$VERSION'" >&2
+    exit 1
+fi
 
 COMMENT="Automated desktop release triggered by release.sh"
 APK_BUILD=false
@@ -104,16 +109,17 @@ if [ "$APK_BUILD" = true ]; then
 fi
 
 echo -e "${CYAN}Bumping version in version.json...${NC}"
-python3 -c "
-import json
+python3 - "$VERSION" "$BUMP_APK" <<'PY'
+import json, sys
+version, bump_apk = sys.argv[1], sys.argv[2]
 with open('version.json', 'r') as f:
     data = json.load(f)
-data['desktop_version'] = '$VERSION'
-if '$BUMP_APK':
-    data['required_apk_version'] = '$VERSION'
+data['desktop_version'] = version
+if bump_apk:
+    data['required_apk_version'] = version
 with open('version.json', 'w') as f:
     json.dump(data, f, indent=4)
-"
+PY
 
 echo -e "${CYAN}Committing and pushing changes...${NC}"
 git add -A
@@ -198,6 +204,10 @@ upload_asset() {
     else
         echo -e "${RED}Failed to upload $(basename "$file") (HTTP $U_HTTP_CODE)${NC}"
         echo "$UPLOAD_RESPONSE"
+        # An incomplete release must not look done: installs fail closed without
+        # SHA256SUMS or an installer (H25). Upload the rest by hand, then go on.
+        echo -e "${RED}The release $VERSION is incomplete.${NC}" >&2
+        exit 1
     fi
 }
 

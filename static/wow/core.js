@@ -39,7 +39,7 @@
         unknown: 'Unknown command', disabled: 'That addon is off', invalid: 'Not a valid value',
         no_keyboard: 'No keyboard access on the PC', no_clipboard: 'No clipboard on the PC',
         empty: 'Nothing to send', failed: 'The PC could not do it', timeout: 'The PC did not answer',
-        offline: 'Not connected', admin_only: 'Only on the PC',
+        offline: 'Not connected', admin_only: 'Only on the PC', busy: 'Just done: wait a moment',
         no_answer: 'The addon opened its box but gave nothing back',
         no_box: 'The addon did not open its box: is it on in game? (/tdc)',
         not_front: 'WoW is not the window in front on the PC',
@@ -908,7 +908,7 @@
             const kb = server.settings.keybinds[s];
             const taken = kb && !(ked.sel && kb.cmd === ked.sel && sameArgs(kb.args, ked.args));
             const m = kb && commandMeta(kb.cmd);
-            return `<option value="${s}"${ked.slot === s ? ' selected' : ''}>Ctrl+Alt+Shift+${s}${taken ? ` (now ${esc(m ? m.label : kb.cmd)})` : ''}</option>`;
+            return `<option value="${esc(s)}"${ked.slot === s ? ' selected' : ''}>Ctrl+Alt+Shift+${esc(s)}${taken ? ` (now ${esc(m ? m.label : kb.cmd)})` : ''}</option>`;
         }).join('');
         slotSel.disabled = !admin();
         slotSel.onchange = () => { ked.slot = slotSel.value; };
@@ -982,22 +982,22 @@
         const argsEl = q('.wow-keyed-args');
         argsEl.innerHTML = '';
         for (const [name, a] of Object.entries(meta ? meta.args : {})) {
-            const id2 = `wow-keyed-arg-${name}`;
+            const id2 = `wow-keyed-arg-${String(name).replace(/[^A-Za-z0-9_-]/g, '_')}`;
             const label = a.label || name;
             const value = ked.args[name] ?? '';
             let input;
             if (a.kind === 'int') {
-                input = `<input type="number" id="${id2}" min="${a.lo}" max="${a.hi}" step="1" value="${esc(value)}" placeholder="${esc(a.default ?? (a.setting ? 'From settings' : ''))}">`;
+                input = `<input type="number" id="${id2}" min="${Number(a.lo) || 0}" max="${Number(a.hi) || 0}" step="1" value="${esc(value)}" placeholder="${esc(a.default ?? (a.setting ? 'From settings' : ''))}">`;
             } else if (a.kind === 'choice') {
                 const choices = a.choices || (server.settings[meta.module] || {})[a.setting] || [];
                 input = `<select id="${id2}"><option value="">Choose…</option>${choices.map(ch => `<option${ch === value ? ' selected' : ''}>${esc(ch)}</option>`).join('')}</select>`;
             } else if (a.kind === 'bool') {
                 input = `<label class="switch"><input type="checkbox" id="${id2}"${value ? ' checked' : ''}><span class="slider"></span></label>`;
             } else {
-                input = `<input type="text" id="${id2}" maxlength="${a.max_len || 40}" value="${esc(value)}" autocomplete="off" spellcheck="false" placeholder="${esc(a.default ?? '')}">`;
+                input = `<input type="text" id="${id2}" maxlength="${Number(a.max_len) || 40}" value="${esc(value)}" autocomplete="off" spellcheck="false" placeholder="${esc(a.default ?? '')}">`;
             }
-            argsEl.insertAdjacentHTML('beforeend', `<div class="form-group"><label for="${id2}">${esc(label)}${a.kind === 'int' ? ` (${a.lo}–${a.hi})` : ''}</label>${input}</div>`);
-            const el = argsEl.querySelector(`#${id2}`);
+            argsEl.insertAdjacentHTML('beforeend', `<div class="form-group"><label for="${id2}">${esc(label)}${a.kind === 'int' ? ` (${Number(a.lo) || 0}–${Number(a.hi) || 0})` : ''}</label>${input}</div>`);
+            const el = document.getElementById(id2);
             el.addEventListener(a.kind === 'bool' || a.kind === 'choice' ? 'change' : 'input', () => {
                 const v = a.kind === 'bool' ? el.checked : el.value.trim();
                 if (v === '' || v === false) delete ked.args[name];
@@ -1322,7 +1322,11 @@
             + '<h3 class="settings-h">How keys reach the game</h3>'
             + '<div class="notice"><i data-lucide="lightbulb"></i><p>WoW lets no addon talk to the PC, so the PC presses keys: WoW must be the window in front. '
             + 'A key with a key slot is one key press (Ctrl+Alt+Shift+F1–F12), in combat too. With the Detent addon, everything else goes through it without opening chat: an addon’s command it runs itself, Blizzard’s it loads into its run button (Ctrl+Alt+Shift+End). '
-            + 'In combat, or without the addon, Blizzard’s commands are typed into chat: Enter, Ctrl+V, Enter, and your clipboard is put back.</p></div>';
+            + 'In combat, or without the addon, Blizzard’s commands are typed into chat: Enter, Ctrl+V, Enter, and your clipboard is put back.</p></div>'
+            + '<div class="setting-group">'
+            + settingRow('Type without seeing WoW', 'Only where this PC cannot tell which window is in front (WoW under Wayland without XWayland): keys then go to whatever window has the keyboard. Off: nothing is typed there.',
+                switchHtml('id="wow-set-type-blind"', s.type_blind === true))
+            + '</div>';
         // Install works from a folder typed but not saved yet: it is saved first
         // (the server takes messages in order), so a first setup needs no
         // round trip through Save.
@@ -1396,9 +1400,9 @@
                 const kb = slotDraft[slot];
                 const m = kb && commandMeta(kb.cmd);
                 return '<div class="wow-slot">'
-                    + `<span class="wow-caps" aria-label="Control Alt Shift ${slot}"><span class="wow-cap">Ctrl</span>+<span class="wow-cap">Alt</span>+<span class="wow-cap">Shift</span>+<span class="wow-cap">${slot}</span></span>`
+                    + `<span class="wow-caps" aria-label="Control Alt Shift ${esc(slot)}"><span class="wow-cap">Ctrl</span>+<span class="wow-cap">Alt</span>+<span class="wow-cap">Shift</span>+<span class="wow-cap">${esc(slot)}</span></span>`
                     + `<span class="wow-slot-name">${kb ? esc(m ? m.label : kb.cmd) : '<span class="wow-slot-free">Free</span>'}</span>`
-                    + (kb ? `<button class="btn btn-ghost wow-slot-clear" type="button" data-slot="${slot}" aria-label="Free ${slot}"><i data-lucide="x"></i></button>` : '')
+                    + (kb ? `<button class="btn btn-ghost wow-slot-clear" type="button" data-slot="${esc(slot)}" aria-label="Free ${esc(slot)}"><i data-lucide="x"></i></button>` : '')
                     + `<span class="wow-slot-macro">${kb ? `Macro text: ${esc(texts[slot] || slash(kb.cmd, kb.args))}` : ''}</span></div>`;
             }).join('') + '</div>';
         setPanes.keys.querySelectorAll('.wow-slot-clear').forEach(b => b.addEventListener('click', () => { delete slotDraft[b.dataset.slot]; renderSlots(); }));
@@ -1468,6 +1472,7 @@
             wow_path: q('#wow-set-path').value.trim(),
             account: q('#wow-set-account').value.trim(),
             companion: q('#wow-set-companion').checked,
+            type_blind: q('#wow-set-type-blind').checked,
             modules: {}, keybinds: slotDraft, slash: {},
         };
         settingsEl.querySelectorAll('[data-toggle]').forEach(i => { out.modules[i.dataset.toggle] = i.checked; });

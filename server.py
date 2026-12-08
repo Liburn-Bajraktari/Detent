@@ -37,7 +37,9 @@ if sys.stdout is None: sys.stdout = open(os.devnull, 'w', encoding='utf-8')
 if sys.stderr is None: sys.stderr = open(os.devnull, 'w', encoding='utf-8')
 if sys.stdin is None:  sys.stdin = open(os.devnull, 'r')
 import asyncio
+import concurrent.futures
 import contextlib
+import urllib.error
 import urllib.request
 import hashlib
 import hmac
@@ -242,7 +244,7 @@ except ImportError:
 from audio_system import AudioSystem
 import app_audio
 from discord_ipc import DiscordIPC
-from macro_system import MacroSystem, AppEnumerator
+from macro_system import MacroSystem, AppEnumerator, powershell_exe
 import media as media_module
 import security
 import wow_addons
@@ -268,7 +270,33 @@ if sys.platform.startswith("win"):
     DATA_DIR = os.path.join(os.getenv("APPDATA", os.path.expanduser("~")), "touch-dashboard")
 else:
     DATA_DIR = os.path.join(os.path.expanduser("~"), ".config", "touch-dashboard")
-os.makedirs(DATA_DIR, exist_ok=True)
+
+
+def _private(path: str) -> None:
+    """chmod 0600 where modes exist (POSIX); Windows' %APPDATA% is per user already."""
+    if os.name == "posix":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def _private_data_dir(path: str, secret_files) -> None:
+    """The data folder holds tokens and keys: this user's only (audit #3), also
+    for an install that made it 0755 before, and its secret files 0600."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    if os.name != "posix":
+        return
+    try:
+        os.chmod(path, 0o700)
+    except OSError as e:
+        logging.getLogger(__name__).warning("Could not make %s private: %s", path, e)
+    for name in secret_files:
+        if os.path.isfile(os.path.join(path, name)):
+            _private(os.path.join(path, name))
+
+
+_private_data_dir(DATA_DIR, ("config.json", "spotify_token.json", "config.json.tmp"))
 
 CONFIG_FILE         = os.path.join(DATA_DIR, "config.json")
 WEATHER_CACHE_FILE  = os.path.join(DATA_DIR, "weather_cache.json")
@@ -327,6 +355,7 @@ DEFAULT_CONFIG: dict = {
     "idle_dim_min": 5,        # burn-in care on tablets: dim the home screen after this many idle minutes (0: never)
     "idle_clock_min": 15,     # ... and show the full-screen clock after this many (0: never)
     "device_av_controls": True,  # paired tablets may toggle Discord camera / screen share
+    "device_power_off": True,    # paired tablets may open the PC's shut-down prompt
     "wow_addons": {},         # the WoW plugin page (wow_addons.WowAddons.clean_settings)
     "bnet_id": "", "bnet_secret": "",   # a Battle.net API client (Settings → Battle.net)
     "bnet_redirect": "",      # where Battle.net returns after a sign-in; "" = this server's /bnet_callback
@@ -391,8 +420,11 @@ def _migrate_config():
         (os.path.join(BASE_DIR, "weather_cache.json"), WEATHER_CACHE_FILE),
     ):
         if os.path.isfile(old) and not os.path.exists(new):
-            try: shutil.copy2(old, new)
-            except Exception: pass
+            try:
+                shutil.copyfile(old, new)       # not copy2: the old file's 0644 must not come along
+                _private(new)
+            except OSError:
+                pass
         elif os.path.exists(old) and old == os.path.join(BASE_DIR, "config.json"):
             try:
                 with open(old, encoding="utf-8") as f: old_data = json.load(f)
@@ -400,8 +432,9 @@ def _migrate_config():
                 for k, v in old_data.items():
                     if k not in new_data or not new_data[k]:
                         new_data[k] = v
-                with open(new, "w", encoding="utf-8") as f: json.dump(new_data, f, indent=2)
-            except Exception: pass
+                security.write_private(new, json.dumps(new_data, indent=2))
+            except (OSError, ValueError):
+                pass
 
 
 def load_config() -> dict:
@@ -416,10 +449,8 @@ def load_config() -> dict:
 
 def save_config():
     with CONFIG_LOCK:
-        tmp = CONFIG_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=2)
-        os.replace(tmp, CONFIG_FILE)
+        # 0600, written whole then swapped in: it holds API secrets and tokens (audit #3).
+        security.write_private(CONFIG_FILE, json.dumps(config, indent=2))
 
 
 _migrate_config()
@@ -455,7 +486,10 @@ except Exception as _fh_err:
 AUTH_TIMEOUT_S          = 5.0    # the first message must be auth or pair_request
 WS_CLOSE_POLICY         = 1008
 WS_CLOSE_UNAUTHORIZED   = 4401   # token missing, invalid or revoked: the client pairs again
-WS_CLOSE_TRY_LATER      = 1013   # too many unauthenticated sockets open
+WS_CLOSE_TRY_LATER      = 1013   # too many unauthenticated sockets open (or a device's, once in)
+MAX_SOCKETS_PER_DEVICE  = 4      # authenticated sockets one paired device may hold (audit #24)
+MAX_AUTH_SOCKETS        = 64     # ... and all paired devices together
+LIMIT_CONCURRENCY       = 256    # uvicorn: connections and requests at once
 # Largest WebSocket message uvicorn accepts (its default is 16 MiB). The biggest
 # real one, a save_config with every macro and pad, is a few kilobytes.
 WS_MAX_MESSAGE_BYTES    = 1 << 20
@@ -466,6 +500,10 @@ paired_devices = security.PairedDevices(os.path.join(DATA_DIR, security.PAIRED_D
 pairing        = security.PairingRequests()
 pending_sockets = security.PendingSockets()
 local_token    = security.LocalControlToken(os.path.join(DATA_DIR, security.LOCAL_TOKEN_FILE))
+# The admin role on /ws: a cookie only this process hands out (audit #1).
+admin_sessions = security.AdminSessions(os.path.join(DATA_DIR, security.ADMIN_KEY_FILE))
+_desktop_mode  = False     # launch_desktop() sets it: the window and the tray hand out admin links
+SERVER_ONLY_LAUNCH_TTL_S = 600.0
 # The LAN addresses are filled in by lifespan(); get_lan_ips is defined below.
 origin_policy  = security.OriginPolicy(SERVER_PORT, lambda: get_lan_ips())
 
@@ -810,6 +848,9 @@ class ConnectionManager:
         """device_id → (in the Android app, its version or None when it is too old to say)."""
         return {c.device_id: (c.in_app, c.app) for c in self._clients if c.device_id}
 
+    def device_count(self) -> int:
+        return sum(1 for c in self._clients if c.device_id)
+
     def device_clients(self, device_id: str) -> list[Client]:
         return [c for c in self._clients if c.device_id == device_id]
 
@@ -880,14 +921,19 @@ def _read_batt_windows() -> dict:
     state = win_battery.get_state() if win_battery is not None else None
     if state:
         return state
-    path = os.path.join(os.environ.get("TEMP", ""), "g502_battery.txt")
+    none = {"pct": None, "state": "unknown", "model": "", "vendor": ""}
+    temp = os.environ.get("TEMP", "")
+    if not temp:                    # "" would be the working folder (H8)
+        return none
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(os.path.join(temp, "g502_battery.txt"), encoding="utf-8", errors="replace") as f:
             # File may contain just a number like "73" or "73%"
-            pct_str = f.read().strip().replace("%", "").strip()
-        return {"pct": float(pct_str), "state": "unknown", "model": "", "vendor": ""}
+            pct = float(f.read(64).strip().replace("%", "").strip())
     except (OSError, ValueError):
-        return {"pct": None, "state": "unknown", "model": "", "vendor": ""}
+        return none
+    if not (math.isfinite(pct) and 0 <= pct <= 100):
+        return none
+    return {**none, "pct": pct}
 
 
 def _snapshot_voice_channel(vc: dict | None) -> dict | None:
@@ -911,6 +957,15 @@ def _snapshot_voice_channel(vc: dict | None) -> dict | None:
 _ART_KEY = secrets.token_bytes(32)
 LOCAL_ART_PREFIX = "/api/local_art?h="
 _current_art_h = ""
+
+
+def _rotate_media_key() -> None:
+    """A removed device's cover and icon URLs stop working at once (H4): the next
+    sys_data (within a second) and audio_apps carry URLs under the new key."""
+    global _ART_KEY
+    _ART_KEY = secrets.token_bytes(32)
+    if sys_data_trigger:
+        sys_data_trigger.set()
 
 
 def _sign_art(h: str) -> str:
@@ -1049,6 +1104,82 @@ def _spend_oauth_state(provider: str, presented) -> bool:
             return False
         del _oauth_states[provider]
         return True
+
+
+# Spotify and Battle.net sign-ins start at a route on this server, so each is
+# bound to the browser that starts it (audit #2): the route opens only with a
+# one-time link the admin socket asked for (oauth_link), makes a state of its
+# own, and sets an HttpOnly cookie the callback must bring back. Another local
+# process can neither start one nor read and finish the PC user's. (Discord's
+# sign-in starts on discord.com; its state goes only to admin sockets.)
+OAUTH_PROVIDERS = {"spotify": "/spotify_login", "bnet": "/bnet_login"}
+OAUTH_LAUNCH_TTL_S = 120.0
+OAUTH_FLOW_MAX = 8
+_oauth_launch: dict[str, tuple[str, float]] = {}        # code -> (provider, expires)
+_oauth_flows: dict[str, tuple[str, str, float]] = {}    # state -> (provider, cookie, expires)
+
+
+def _bounded(d: dict, now: float, expires_at) -> None:
+    for k in [k for k, v in d.items() if expires_at(v) <= now]:
+        del d[k]
+    while len(d) >= OAUTH_FLOW_MAX:
+        d.pop(next(iter(d)))
+
+
+def _oauth_launch_path(provider: str) -> str:
+    code = secrets.token_urlsafe(24)
+    now = time.monotonic()
+    with _oauth_lock:
+        _bounded(_oauth_launch, now, lambda v: v[1])
+        _oauth_launch[code] = (provider, now + OAUTH_LAUNCH_TTL_S)
+    return f"{OAUTH_PROVIDERS[provider]}?l={code}"
+
+
+def _oauth_begin(provider: str, code) -> tuple[str, str] | None:
+    """Spend a launch link: a fresh (state, cookie) for this sign-in, or None."""
+    if not isinstance(code, str) or not code:
+        return None
+    now = time.monotonic()
+    with _oauth_lock:
+        entry = _oauth_launch.get(code)
+        if not entry or entry[0] != provider:
+            return None
+        del _oauth_launch[code]
+        if entry[1] <= now:
+            return None
+        state, cookie = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
+        _bounded(_oauth_flows, now, lambda v: v[2])
+        _oauth_flows[state] = (provider, cookie, now + OAUTH_STATE_TTL_S)
+        return state, cookie
+
+
+def _oauth_finish(provider: str, state, cookie) -> bool:
+    """True once for a sign-in this browser started; a wrong guess cancels nothing."""
+    if not (isinstance(state, str) and isinstance(cookie, str)):
+        return False
+    with _oauth_lock:
+        entry = _oauth_flows.get(state)
+        if not (entry and entry[0] == provider and time.monotonic() < entry[2]
+                and hmac.compare_digest(cookie.encode(), entry[1].encode())):
+            return False
+        del _oauth_flows[state]
+        return True
+
+
+def _oauth_cookie_name(provider: str) -> str:
+    return f"td_oauth_{provider}"
+
+
+def _oauth_redirect(provider: str, url: str, cookie: str) -> RedirectResponse:
+    res = RedirectResponse(url)
+    # Lax: the provider's redirect back is a cross-site top-level GET.
+    res.set_cookie(_oauth_cookie_name(provider), cookie, max_age=int(OAUTH_STATE_TTL_S), path="/",
+                   httponly=True, samesite="lax")
+    return res
+
+
+def _oauth_link_refused() -> HTMLResponse:
+    return HTMLResponse("<p>Start this sign-in from Settings in Detent on the PC.</p>", status_code=403)
 
 
 def _discord_auth_url() -> str:
@@ -1315,6 +1446,10 @@ def _weather_from_owm(data: dict) -> dict:
     }
 
 
+# https: the API key rides in the query string (audit #21).
+OWM_WEATHER_URL = "https://api.openweathermap.org/data/2.5/weather"
+
+
 async def fetch_weather():
     global last_weather_data
 
@@ -1326,7 +1461,7 @@ async def fetch_weather():
         try:
             res = await asyncio.to_thread(
                 REQ_SESSION.get,
-                "http://api.openweathermap.org/data/2.5/weather",
+                OWM_WEATHER_URL,
                 params={"q": config["weather_city"], "appid": config["weather_api"],
                         "units": "metric"},
                 timeout=5,
@@ -1459,14 +1594,14 @@ async def _do_pipewire_route() -> None:
             # Preserve loopbacks so local audio feedback works (via module-loopback)
             if dest_port not in app_ports and "loopback" not in dest_port:
                 await asyncio.to_thread(
-                    subprocess.run, ["pw-link", "-d", current_src_port, dest_port],
+                    subprocess.run, ["pw-link", "-d", "--", current_src_port, dest_port],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
                 )
 
     for i, dest_port in enumerate(app_ports):
         src = sb_FL if i % 2 == 0 else sb_FR
         await asyncio.to_thread(
-            subprocess.run, ["pw-link", src, dest_port],
+            subprocess.run, ["pw-link", "--", src, dest_port],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
         )
 
@@ -1543,7 +1678,7 @@ async def _make_config_sync(sinks: list[dict], initial_disc: dict | None = None)
 # What a paired device may read of the config: display and live-control state.
 # An allowlist, so a new secret added to the config later is never sent by default.
 DEVICE_CFG_KEYS = (
-    "theme", "play_key_cover", "idle_dim_min", "idle_clock_min", "audio_names", "hidden_audio_devices", "disc_vc_enabled", "disc_sort_speakers",
+    "device_power_off", "theme", "play_key_cover", "idle_dim_min", "idle_clock_min", "audio_names", "hidden_audio_devices", "disc_vc_enabled", "disc_sort_speakers",
     "show_mouse_batt", "show_hw_stats", "spot_enabled", "weather_enabled", "disc_enabled",
     "audio_enabled", "sb_enabled", "soundboard_volume", "soundboard_feedback", "soundboard_to_mic",
     "device_av_controls",
@@ -1596,6 +1731,17 @@ async def broadcast_config_sync():
 # Check for updates on GitHub. Releases are still mirrored to Codeberg by
 # release.sh, but only for installs that predate the move and poll it.
 RELEASES_API_URL = "https://api.github.com/repos/Liburn-Bajraktari/Detent/releases"
+RELEASES_MAX_BYTES = 2 * 1024 * 1024    # the list's first page is ~100 KB (H15)
+
+
+# Tablets show and copy this link, and the app downloads from it: only this
+# repository's release downloads, over https (audit #13).
+_APK_URL_RE = re.compile(r"https://github\.com/Liburn-Bajraktari/Detent/releases/download/"
+                         r"v\d{1,4}\.\d{1,4}\.\d{1,4}/[A-Za-z0-9._-]{1,80}\.apk")
+
+
+def _apk_url_ok(url) -> bool:
+    return isinstance(url, str) and _APK_URL_RE.fullmatch(url) is not None
 
 
 async def check_for_updates() -> dict:
@@ -1612,7 +1758,10 @@ async def check_for_updates() -> dict:
                     headers={"User-Agent": f"TouchDashboard/{VERSION}", "Accept": "application/vnd.github+json"}
                 )
                 with urllib.request.urlopen(req, timeout=5) as resp:
-                    data = _loads(resp.read())
+                    raw = resp.read(RELEASES_MAX_BYTES + 1)
+                    if len(raw) > RELEASES_MAX_BYTES:
+                        raise ValueError("the release list is too large")
+                    data = _loads(raw)
                     if isinstance(data, list) and len(data) > 0:
                         return data
             except Exception as err:
@@ -1643,13 +1792,14 @@ async def check_for_updates() -> dict:
                 if not apk_url_found:
                     apks = [a for a in release.get("assets", []) if a.get("name", "").endswith(".apk")]
                     apks.sort(key=lambda a: not a.get("name", "").startswith("Detent-"))
-                    if apks:
-                        update_apk_url = apks[0].get("browser_download_url", "")
+                    if apks and _apk_url_ok(apks[0].get("browser_download_url")):
+                        update_apk_url = apks[0]["browser_download_url"]
                         apk_url_found = True
                             
                 # Check for desktop update (ignore tags starting with apk-)
                 if not desktop_checked and not tag.lower().startswith("apk-"):
-                    if tag != f"v{VERSION}" and tag != VERSION:
+                    # Newer only: a release list whose newest is older is never an offer to go back.
+                    if RELEASE_TAG_RE.fullmatch(tag) and _version_key(tag) > _version_key(VERSION):
                         update_available = True
                         latest_version = tag
                         update_notes = release.get("body", "")
@@ -1683,6 +1833,11 @@ async def lifespan(app: FastAPI):
     os.makedirs(SOUNDS_DIR, exist_ok=True)
     await origin_policy.refresh()
     await asyncio.to_thread(local_token.rotate)
+    await asyncio.to_thread(admin_sessions.load)
+    if not _desktop_mode:
+        # Headless: the only way to make a browser on this PC the PC's own user.
+        logger.info("To use a browser on this PC as the PC, open %s within %d minutes",
+                    admin_launch_url(SERVER_ONLY_LAUNCH_TTL_S), SERVER_ONLY_LAUNCH_TTL_S // 60)
 
     async def update_monitor_loop():
         # Allow initial clients to connect before first check
@@ -1871,6 +2026,9 @@ async def lifespan(app: FastAPI):
     app.state.bg_tasks = tasks
     yield
 
+    # A token left on disk after exit could be replayed to whatever listens on
+    # this port next (audit #6).
+    await asyncio.to_thread(local_token.clear)
     if spotify_reader is not None and not spotify_reader.done():
         tasks.append(spotify_reader)
     for t in tasks:
@@ -1888,7 +2046,8 @@ async def lifespan(app: FastAPI):
         mpris_mon.stop()
 
 
-_app = FastAPI(lifespan=lifespan)
+# No /openapi.json, /docs or /redoc: a map of every route for anyone on the LAN (H26).
+_app = FastAPI(lifespan=lifespan, openapi_url=None, docs_url=None, redoc_url=None)
 
 
 def _require_loopback(request: Request) -> None:
@@ -2032,12 +2191,12 @@ async def serve_local_art(request: Request, h: str = "", k: str = ""):
     if origin and origin_policy.origin_allowed(
             origin, request.client.host if request.client else None, request.headers.get("user-agent", "")):
         headers["Access-Control-Allow-Origin"] = origin
-    cover = media_module.get_cover(h)    # a player's data: cover, decoded once
+    # Only the cover read into memory (a picture by its first bytes), with that
+    # type: never a file from disk by its name (audit #16).
+    cover = media_module.get_cover(h)
     if cover:
+        headers.update({"X-Content-Type-Options": "nosniff", "Content-Disposition": "inline"})
         return Response(content=cover[0], media_type=cover[1], headers=headers)
-    path = media_module.get_last_mpris_art_path()
-    if path and await asyncio.to_thread(os.path.exists, path):
-        return FileResponse(path, headers=headers)
     return JSONResponse({"error": "No art"}, status_code=404)
 
 
@@ -2047,14 +2206,30 @@ async def serve_app_icon(a: str = "", k: str = ""):
     if not (app_audio.APP_ID_RE.fullmatch(a) and hmac.compare_digest(k.encode(), _sign_icon(a).encode())):
         return JSONResponse({"error": "No icon"}, status_code=404)
     path = app_audio.icon_path(a)
-    if not path:
+    data = await asyncio.to_thread(app_audio.icon_bytes, path) if path else None
+    if not data:
         return JSONResponse({"error": "No icon"}, status_code=404)
-    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=86400"})
+    return Response(content=data, media_type="image/png",
+                    headers={"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"})
+
+
+def admin_launch_url(ttl: float = security.ADMIN_LAUNCH_TTL_S) -> str:
+    """A one-time link that makes the browser opening it the PC's own user (admin)."""
+    return f"http://127.0.0.1:{origin_policy.port}/?admin={admin_sessions.mint_launch(ttl)}"
 
 
 @_app.get("/")
 async def index(request: Request):
     global last_host_url
+    code = request.query_params.get("admin")
+    if code is not None:
+        # A launch link from the desktop window or the tray: on loopback, spend
+        # the code for the admin cookie; anywhere else, just the page.
+        res = RedirectResponse("/", status_code=303)
+        if security.is_loopback(request.client.host if request.client else None) and admin_sessions.redeem(code):
+            res.set_cookie(security.ADMIN_COOKIE, admin_sessions.cookie(), max_age=security.ADMIN_SESSION_MAX_AGE_S,
+                           path="/", httponly=True, samesite="strict")
+        return res
     last_host_url = request.url.netloc
     html, etag = _load_template()
     # NOTE: Discord initial state is now delivered via WS config_sync,
@@ -2090,11 +2265,15 @@ async def _manifest():
 
 
 @_app.get("/spotify_login", dependencies=[Depends(_require_loopback)])
-async def spotify_login():
+async def spotify_login(l: str | None = None):
     sp = get_sp_oauth()
     if not sp:
         return JSONResponse({"error": "No Spotify credentials configured"})
-    return RedirectResponse(sp.get_authorize_url(state=_oauth_state("spotify")))
+    flow = _oauth_begin("spotify", l)
+    if flow is None:
+        return _oauth_link_refused()
+    state, cookie = flow
+    return _oauth_redirect("spotify", sp.get_authorize_url(state=state), cookie)
 
 
 def _oauth_state_mismatch() -> HTMLResponse:
@@ -2103,12 +2282,13 @@ def _oauth_state_mismatch() -> HTMLResponse:
 
 
 @_app.get("/callback", dependencies=[Depends(_require_loopback)])
-async def spotify_callback(code: str | None = None, state: str | None = None, error: str | None = None):
+async def spotify_callback(request: Request, code: str | None = None, state: str | None = None,
+                           error: str | None = None):
     global force_media_update
     sp = get_sp_oauth()
     if not sp:
         return RedirectResponse("/")
-    if not _spend_oauth_state("spotify", state):
+    if not _oauth_finish("spotify", state, request.cookies.get(_oauth_cookie_name("spotify"))):
         logger.warning("Spotify sign-in callback refused: OAuth state missing or wrong")
         return _oauth_state_mismatch()
     if error or not code:
@@ -2191,18 +2371,23 @@ def _bnet_page(title: str, text: str, status: int = 200) -> HTMLResponse:
 
 
 @_app.get("/bnet_login", dependencies=[Depends(_require_loopback)])
-async def bnet_login():
+async def bnet_login(l: str | None = None):
+    flow = _oauth_begin("bnet", l)
+    if flow is None:
+        return _oauth_link_refused()
+    state, cookie = flow
     try:
-        url = armory.authorize_url(_bnet_redirect(), f"{origin_policy.port}.{_oauth_state('bnet')}")
+        url = armory.authorize_url(_bnet_redirect(), f"{origin_policy.port}.{state}")
     except ArmoryError:
         return _bnet_page("No Battle.net key yet", BNET_SIGN_IN_HELP["no_key"], 400)
-    return RedirectResponse(url)
+    return _oauth_redirect("bnet", url, cookie)
 
 
 @_app.get("/bnet_callback", dependencies=[Depends(_require_loopback)])
-async def bnet_callback(code: str | None = None, state: str | None = None, error: str | None = None):
+async def bnet_callback(request: Request, code: str | None = None, state: str | None = None,
+                        error: str | None = None):
     presented = state.rsplit(".", 1)[-1] if isinstance(state, str) else None
-    if not _spend_oauth_state("bnet", presented):
+    if not _oauth_finish("bnet", presented, request.cookies.get(_oauth_cookie_name("bnet"))):
         logger.warning("Battle.net sign-in callback refused: OAuth state missing or wrong")
         return _oauth_state_mismatch()
     if error or not code:
@@ -2232,9 +2417,23 @@ SETUP_MAX_BYTES      = 400 << 20      # the frozen Windows app's installer (pack
 FROZEN               = bool(getattr(sys, "frozen", False))
 
 
+class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """GitHub sends release files on through a redirect: https only (audit #20)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise urllib.error.HTTPError(newurl, code, f"refused a redirect to {newurl}", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _download(url: str, limit: int) -> bytes:
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise ValueError(f"not https: {url}")
     req = urllib.request.Request(url, headers={"User-Agent": f"TouchDashboard/{VERSION}"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    opener = urllib.request.build_opener(_HttpsOnlyRedirects())
+    with opener.open(req, timeout=20) as resp:
+        if urllib.parse.urlsplit(resp.geturl()).scheme != "https":
+            raise ValueError(f"{url} ended at {resp.geturl()}")
         data = resp.read(limit + 1)
     if len(data) > limit:
         raise ValueError(f"{url} is larger than {limit} bytes")
@@ -2259,6 +2458,8 @@ def _fetch_verified_installer(tag: str) -> str:
     """
     if not RELEASE_TAG_RE.fullmatch(tag):
         raise ValueError(f"not a release tag: {tag!r}")
+    if _version_key(tag) <= _version_key(VERSION):
+        raise ValueError(f"{tag} is not newer than {VERSION}: never installed backwards")
     name = _installer_name(tag)
     sums = _sha256sums(_download(f"{RELEASE_DOWNLOAD_URL}/{tag}/SHA256SUMS", SUMS_MAX_BYTES)
                        .decode("utf-8", errors="replace"))
@@ -2286,7 +2487,7 @@ def _installer_argv(path: str) -> list[str]:
         return [path, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", f"/TDWAIT={os.getpid()}"]
     if get_os_target() == "linux":
         return ["bash", path]
-    return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path]
+    return [powershell_exe(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path]
 
 
 # install.ps1, once the release is downloaded and checked: a hidden copy of it
@@ -2578,11 +2779,23 @@ async def websocket_endpoint(ws: WebSocket):
         pending_sockets.release(ip)
     if client is None:
         return
+    if client.device_id and (len(ws_manager.device_clients(client.device_id)) >= MAX_SOCKETS_PER_DEVICE
+                             or ws_manager.device_count() >= MAX_AUTH_SOCKETS):
+        # Each socket can keep a worker thread busy: one device cannot take them all (audit #24).
+        logger.warning("WebSocket from %s refused: device %s has too many open", ip, client.device_id)
+        await ws.send_text(_dumps({"type": "auth_ok", "data": {
+            "role": client.role, "device_id": client.device_id, "name": client.name}}))
+        await _close(ws, WS_CLOSE_TRY_LATER, "too many connections")
+        return
     try:
         # auth_ok goes out before the client joins the broadcasts, so it is always first.
         await ws.send_text(_dumps({"type": "auth_ok", "data": {
             "role": client.role, "device_id": client.device_id, "name": client.name}}))
         ws_manager.add(client)
+        if client.device_id and paired_devices.get(client.device_id) is None:
+            # Removed on the PC while auth_ok was on its way: _revoke_device missed it (H2).
+            await _close(ws, WS_CLOSE_UNAUTHORIZED, "revoked")
+            return
         _view_changed(client)
         await _send_initial_state(client)
         # Until the client hangs up, or a handler closed it (unpair_self).
@@ -2619,7 +2832,10 @@ async def _authenticate(ws: WebSocket, ip: str, origin: str | None) -> Client | 
 
     msg = _parse_message(raw) or {}
     if msg.get("type") == "auth":
-        if security.is_loopback(ip) and origin_policy.is_admin_origin(origin):
+        # Loopback and the dashboard's origin are not enough: other OS users and
+        # local processes share loopback and can send any Origin (audit #1).
+        if (security.is_loopback(ip) and origin_policy.is_admin_origin(origin)
+                and admin_sessions.check(ws.cookies.get(security.ADMIN_COOKIE))):
             return Client(ws, "admin", ip)
         device = paired_devices.verify(msg.get("token"))
         if device is None:
@@ -2631,6 +2847,21 @@ async def _authenticate(ws: WebSocket, ip: str, origin: str | None) -> Client | 
         return await _pair(ws, ip, msg.get("device_name"), _app_version(msg), _in_app(ws))
     await _close(ws, WS_CLOSE_POLICY, "auth required")
     return None
+
+
+PAIR_WAKEUP_EVERY_S = 30.0
+_last_pair_wakeup = float("-inf")
+
+
+def _wake_for_pairing() -> None:
+    """Show the window for a pairing request, at most every PAIR_WAKEUP_EVERY_S:
+    a LAN peer opening and cancelling requests must not keep raising it (audit #22)."""
+    global _last_pair_wakeup
+    now = time.monotonic()
+    if now - _last_pair_wakeup < PAIR_WAKEUP_EVERY_S:
+        return
+    _last_pair_wakeup = now
+    _desktop_module.wakeup()
 
 
 async def _pair(ws: WebSocket, ip: str, device_name, app: str | None = None, in_app: bool = False) -> Client | None:
@@ -2650,7 +2881,7 @@ async def _pair(ws: WebSocket, ip: str, device_name, app: str | None = None, in_
             "code": req.code, "expires_in": int(req.remaining(pairing.clock()))}})
         await ws_manager.broadcast(_pair_pending_msg(req), admin_only=True)
         # A window hidden in the tray must come forward, or nobody sees the prompt.
-        await asyncio.to_thread(_desktop_module.wakeup)
+        await asyncio.to_thread(_wake_for_pairing)
         status = await _await_pair_decision(ws, req)
     finally:
         pairing.close(req)
@@ -2748,6 +2979,8 @@ def _refusal(client: Client, key: str) -> str | None:
         return "admin_only"
     if key in DEVICE_AV_ACTIONS and not client.is_admin and not config.get("device_av_controls", True):
         return "disabled"
+    if key == "action:sys_power_off" and not client.is_admin and config.get("device_power_off", True) is False:
+        return "disabled"
     return None
 
 
@@ -2831,6 +3064,9 @@ async def _run_macro(client: Client, macro: dict) -> None:
         raise ValueError(f"macro {macro.get('id')!r} has nothing to run")
 
 
+SAVE_CONFIG_KEYS = frozenset(DEFAULT_CONFIG) - {"disc_token"}
+
+
 async def _ws_save_config(client: Client, msg: dict) -> None:
     global global_sp_oauth
     data = msg.get("data")
@@ -2841,6 +3077,11 @@ async def _ws_save_config(client: Client, msg: dict) -> None:
     old_wx_api, old_wx_city   = config.get("weather_api"), config.get("weather_city")
     old_spot_id               = config.get("spot_id")
 
+    # Settings only: what DEFAULT_CONFIG names. disc_token is the server's own (H26).
+    unknown = [k for k in data if k not in SAVE_CONFIG_KEYS]
+    if unknown:
+        logger.debug("save_config: ignored %s", ", ".join(sorted(map(str, unknown))[:10]))
+        data = {k: v for k, v in data.items() if k in SAVE_CONFIG_KEYS}
     for key in ("hidden_audio_devices", "audio_order"):
         if key in data:
             data[key] = _clean_sink_names(data[key])
@@ -2851,6 +3092,8 @@ async def _ws_save_config(client: Client, msg: dict) -> None:
             data[key] = _with_ids(data[key], id_key)
     if "device_av_controls" in data:
         data["device_av_controls"] = data["device_av_controls"] is True
+    if "device_power_off" in data:
+        data["device_power_off"] = data["device_power_off"] is True
     for key, choices in IDLE_CHOICES.items():
         if key in data:
             data[key] = _idle_minutes(key, data[key], choices)
@@ -3237,11 +3480,17 @@ async def _ws_unpair_self(client: Client, msg: dict) -> None:
     await _revoke_device(client.device_id, 1000, "forgotten")
 
 
+# Pairing changes run on their own threads: the default pool can be full of
+# device handlers waiting on locks, and a revoke must never wait behind them (audit #24).
+_ADMIN_IO = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="admin-io")
+
+
 async def _revoke_device(device_id: str, code: int, reason: str) -> None:
     """Delete the device's entry, then close every socket it has open."""
-    if not await asyncio.to_thread(paired_devices.revoke, device_id):
+    if not await asyncio.get_running_loop().run_in_executor(_ADMIN_IO, paired_devices.revoke, device_id):
         raise ValueError("unknown device")
     logger.info("Paired device %s removed (%s)", device_id, reason)
+    _rotate_media_key()
     for c in ws_manager.device_clients(device_id):
         ws_manager.remove(c)
         await _close(c.ws, code, reason)
@@ -3437,6 +3686,14 @@ async def _ws_bnet_add_character(client: Client, msg: dict) -> None:
     await _use_character(entry, found.get("role_tag"))
 
 
+async def _ws_oauth_link(client: Client, msg: dict) -> None:
+    """A one-time path that starts a Spotify / Battle.net sign-in (audit #2)."""
+    provider = msg["data"]["provider"]
+    if provider not in OAUTH_PROVIDERS:
+        raise ValueError("unknown provider")
+    await _send(client.ws, {"type": "oauth_link", "data": {"provider": provider, "path": _oauth_launch_path(provider)}})
+
+
 async def _ws_bnet_sign_out(client: Client, msg: dict) -> None:
     await asyncio.to_thread(armory.sign_out)
     await _bnet_changed()
@@ -3564,6 +3821,7 @@ WS_HANDLERS = {
     "bnet_remove_character": _ws_bnet_remove_character,
     "bnet_add_character": _ws_bnet_add_character,
     "bnet_sign_out":      _ws_bnet_sign_out,
+    "oauth_link":         _ws_oauth_link,
 }
 
 # Names a client may send as {"type": "action", "data": <name>}. Launchers
@@ -3582,6 +3840,7 @@ ADMIN_ACTIONS = frozenset({
     "check_update", "run_update", "pair_decision", "rename_device", "revoke_device",
     "action:spot_clear_auth", "action:disc_auth", "action:disc_clear_auth", "wow_settings_save",
     "wow_companion_install", "bnet_lookup", "bnet_use_character", "bnet_remove_character", "bnet_add_character", "bnet_sign_out",
+    "oauth_link",
 })
 # Paired devices may use these only while device_av_controls is on.
 DEVICE_AV_ACTIONS = frozenset({"action:disc_cam", "action:disc_screen"})
@@ -3848,12 +4107,30 @@ async def _media_command(cmd: str, value: float | None = None, ws: WebSocket | N
     await _media_result(ws, "seek" if cmd.startswith("seek") else cmd, ok)
 
 
+POWER_OFF_COOLDOWN_S = 5.0
+_last_power_off = float("-inf")
+LINUX_SHUTDOWN_PROMPTS = (
+    ("kde", ["dbus-send", "--session", "--print-reply", "--dest=org.kde.LogoutPrompt", "/LogoutPrompt",
+             "org.kde.LogoutPrompt.promptShutDown"]),
+    ("gnome", ["gnome-session-quit", "--power-off"]),
+    ("xfce", ["xfce4-session-logout"]),
+    ("cinnamon", ["cinnamon-session-quit", "--power-off"]),
+    ("mate", ["mate-session-save", "--shutdown-dialog"]),
+)
+
+
 async def _handle_action(ws: WebSocket, action: str):
     """Dispatch an 'action' message from the WebSocket client."""
     global force_media_update
 
     # ── system actions ────────────────────────────────────────────────────────
     if action == "sys_power_off":
+        global _last_power_off
+        now = time.monotonic()
+        if now - _last_power_off < POWER_OFF_COOLDOWN_S:
+            logger.info("Shut-down prompt asked for again within %.0f s: ignored", POWER_OFF_COOLDOWN_S)
+            return
+        _last_power_off = now
         if sys.platform.startswith("win"):
             def _shutdown_prompt():
                 import comtypes.client
@@ -3864,20 +4141,16 @@ async def _handle_action(ws: WebSocket, action: str):
                 logger.error(f"Failed to show Windows shutdown prompt: {e}")
         elif sys.platform.startswith("linux"):
             desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+            argv = next((cmd for de, cmd in LINUX_SHUTDOWN_PROMPTS if de in desktop), None)
+            if argv is None:
+                logger.warning(f"Unsupported DE for shutdown prompt: {desktop}")
+                return
             try:
-                if "kde" in desktop:
-                    subprocess.run(["dbus-send", "--session", "--print-reply", "--dest=org.kde.LogoutPrompt", "/LogoutPrompt", "org.kde.LogoutPrompt.promptShutDown"], check=False)
-                elif "gnome" in desktop:
-                    subprocess.run(["gnome-session-quit", "--power-off"], check=False)
-                elif "xfce" in desktop:
-                    subprocess.run(["xfce4-session-logout"], check=False)
-                elif "cinnamon" in desktop:
-                    subprocess.run(["cinnamon-session-quit", "--power-off"], check=False)
-                elif "mate" in desktop:
-                    subprocess.run(["mate-session-save", "--shutdown-dialog"], check=False)
-                else:
-                    logger.warning(f"Unsupported DE for shutdown prompt: {desktop}")
-            except Exception as e:
+                # Started, never waited for: the prompt stays up until answered, and
+                # run() held the event loop, and every screen, that long (audit #23).
+                subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+            except OSError as e:
                 logger.error(f"Failed to show Linux shutdown prompt: {e}")
         return
 
@@ -3923,12 +4196,7 @@ async def _handle_action(ws: WebSocket, action: str):
         auth_url = _discord_auth_url() if disc_ipc_instance else ""
         if disc_ipc_instance and disc_ipc_instance.connected:
             # Standard Discord (and Vesktop): trigger native in-app consent popup via IPC.
-            disc_ipc_instance.send(1, {
-                "cmd": "AUTHORIZE",
-                "args": {"client_id": disc_ipc_instance.client_id,
-                          "scopes": ["rpc", "rpc.notifications.read", "rpc.voice.read", "rpc.video.read", "rpc.screenshare.read", "rpc.activities.write", "rpc.screenshare.write", "rpc.video.write", "rpc.voice.write"]},
-                "nonce": "AUTHORIZE_REQ",
-            })
+            disc_ipc_instance.request_authorize(DISCORD_SCOPES.split())
             
             # Standard Discord silently drops the AUTHORIZE frame if scopes are not
             # whitelisted (like rpc.voice.read). Start a timer to open the browser if so.
@@ -4050,15 +4318,15 @@ def _show_discord() -> None:
             import winreg
             # '"C:\...\app-1.0.x\Discord.exe" --url -- "%1"', written by Discord itself
             command = winreg.QueryValue(winreg.HKEY_CLASSES_ROOT, r"discord\shell\open\command")
-            exe = re.match(r'\s*(?:"([^"]+)"|(\S+))', command)
+            exe = _registry_exe(command)
             if exe:
-                _popen([exe.group(1) or exe.group(2)])
+                _popen([exe])
         elif shutil.which("xdg-mime") and shutil.which("gtk-launch"):
             entry = subprocess.run(["xdg-mime", "query", "default", "x-scheme-handler/discord"],
                                    capture_output=True, text=True, timeout=2).stdout.strip()
             if entry.endswith(".desktop"):
                 # Exec=/usr/bin/discord --url -- %u: with no link, %u is dropped
-                _popen(["gtk-launch", entry])
+                _popen(["gtk-launch", "--", entry])
     except (OSError, subprocess.SubprocessError) as e:
         logger.debug(f"Could not bring Discord forward: {e}")
 
@@ -4138,8 +4406,25 @@ def _windows_default_browser() -> str | None:
         command = winreg.QueryValue(winreg.HKEY_CLASSES_ROOT, rf"{prog_id}\shell\open\command")
     except OSError:
         return None
-    exe = re.match(r'\s*(?:"([^"]+)"|(\S+))', command)     # '"C:\...\firefox.exe" -osint -url "%1"'
-    return exe and (exe.group(1) or exe.group(2))
+    return _registry_exe(command)     # '"C:\...\firefox.exe" -osint -url "%1"'
+
+
+def _registry_exe(command: str) -> str | None:
+    """The program a shell\\open\\command runs: the quoted path, or an unquoted
+    one up to its ".exe" (spaces and all: taking the first word ran
+    C:\\Program for C:\\Program Files\\…). Only a full path to a file there (H8)."""
+    if not isinstance(command, str):
+        return None
+    command = command.strip()
+    m = re.match(r'"([^"]+)"', command)
+    if m:
+        path = m.group(1)
+    else:
+        m = re.match(r"(.+?\.exe)(?=\s|$)", command, re.I)
+        path = m.group(1) if m else ""
+    if not path or not (os.path.isabs(path) or re.match(r"[A-Za-z]:[\\/]", path)) or not os.path.isfile(path):
+        return None
+    return path
 
 
 def _launch_browser():
@@ -4178,7 +4463,7 @@ def _launch_file_manager():
                 stderr=subprocess.DEVNULL, timeout=2,
             ).decode().strip()
             if entry.endswith(".desktop"):
-                return _popen(["gtk-launch", entry])
+                return _popen(["gtk-launch", "--", entry])
         except Exception:
             pass
     candidates: list[str] = []
@@ -4252,18 +4537,24 @@ def run_fastapi_server(host="0.0.0.0", port=8888, reload=False):
     os.environ["TD_PORT"] = str(port)
     origin_policy.port = port
     if reload:
-        uvicorn.run("server:_app", host=host, port=port, reload=True, ws_max_size=WS_MAX_MESSAGE_BYTES,
+        uvicorn.run("server:_app", host=host, port=port, reload=True, ws_max_size=WS_MAX_MESSAGE_BYTES, proxy_headers=False,
                     reload_dirs=[BASE_DIR, os.path.join(RESOURCE_DIR, "templates")])
     else:
+        # proxy_headers off: nothing sits in front of this server, and a loopback
+        # caller's X-Forwarded-For must never pass for another address (H1).
         cfg = uvicorn.Config(_app, host=host, port=port, log_level="warning",
-                             ws_max_size=WS_MAX_MESSAGE_BYTES)
+                             ws_max_size=WS_MAX_MESSAGE_BYTES, limit_concurrency=LIMIT_CONCURRENCY,
+                             proxy_headers=False)
         uvicorn_server = uvicorn.Server(cfg)
         uvicorn_server.run()
 
 
 def launch_desktop(host: str = "0.0.0.0", port: int = 8888) -> None:
     """Start the pywebview desktop window with pystray system tray."""
+    global _desktop_mode
+    _desktop_mode = True
     _desktop_module.launch_desktop(
+        admin_url_fn=admin_launch_url,
         host=host,
         port=port,
         icon_path=APP_ICON_PATH,

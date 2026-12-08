@@ -122,7 +122,7 @@
                 const full = c.label && c.label !== name ? `${name} (${c.label})` : c.name;
                 return `<${cast ? 'button' : 'div'} class="${cast ? 'btn ' : ''}wow-buff" ${cast ? `type="button" data-cast="${api.esc(c.cast)}"` : 'role="img"'} data-state="${c.ok ? 'on' : (c.hidden ? 'hidden' : 'off')}" title="${api.esc(full)}" aria-label="${api.esc(`${full}: ${cast ? 'missing, tap to cast' : word.toLowerCase()}`)}">`
                     + `<span class="key-glyph"><i data-lucide="${GLYPHS[c.id] || 'circle'}"></i>${KEY_WARN}</span><span class="wow-buff-name">${api.esc(name)}</span>`
-                    + `<span class="wow-buff-state"><span class="wow-buff-led" aria-hidden="true"></span><span class="wow-buff-word">${word}</span></span></${cast ? 'button' : 'div'}>`;
+                    + `<span class="wow-buff-state"><span class="wow-buff-led" aria-hidden="true"></span><span class="wow-buff-word">${api.esc(word)}</span></span></${cast ? 'button' : 'div'}>`;
             }).join('');
             api.icons(ui.buffs);
             fitBuffs();
@@ -180,7 +180,7 @@
                     box.innerHTML = r.items.length ? r.items.map(it => '<div class="wow-found">'
                         + `<span class="wow-found-name">${api.esc(it.name || `Item ${it.id}`)}</span><span class="wow-found-n num">${fmt(it.n)}</span>`
                         + `<span class="wow-found-where">${it.where.map(w => api.esc(`${w.who} ${w.loc} ${w.n}`)).join(' · ')}</span></div>`).join('')
-                        + (r.more ? `<p class="wow-cell-note">${r.more} more: narrow the search</p>` : '')
+                        + (r.more ? `<p class="wow-cell-note">${Number(r.more) || 0} more: narrow the search</p>` : '')
                         : `<p class="wow-cell-note">Nothing called “${api.esc(q)}” in the bags the addon has seen. Banks count once you open them.</p>`;
                 }, (reason) => {
                     if (n === asked) box.innerHTML = `<p class="wow-cell-note">Not searched (${api.esc(reason)}).</p>`;
@@ -216,9 +216,9 @@
         const v = (me && me.vault) || {};
         const others = ((data && data.chars) || []).filter(c => !c.current && c.keystone);
         ui.key.innerHTML = `<div class="scribble"><span class="ch-name">Keystone</span><span class="live num"><span class="live-v">${ks ? api.esc(`+${ks.level} ${ks.name || ''}`) : '—'}</span></span></div>`
-            + '<div class="wow-vault">' + VAULT.map(([k, name]) => `<div class="wow-vault-row"><span>${name}</span><span class="wow-vault-pips" data-n="${v[k] || 0}">`
-                + [1, 2, 3].map(n => `<span class="wow-pip${(v[k] || 0) >= n ? ' is-on' : ''}"></span>`).join('') + '</span></div>').join('') + '</div>'
-            + (others.length ? '<div class="wow-key-alts"><span class="wow-key-alts-h">Alts</span>' + others.slice(0, 8).map(c => `<span>${api.esc(c.name)} <span class="num">+${c.keystone.level}</span> ${api.esc(c.keystone.name || '')}</span>`).join('') + '</div>' : '')
+            + '<div class="wow-vault">' + VAULT.map(([k, name]) => `<div class="wow-vault-row"><span>${name}</span><span class="wow-vault-pips" data-n="${Number(v[k]) || 0}">`
+                + [1, 2, 3].map(n => `<span class="wow-pip${(Number(v[k]) || 0) >= n ? ' is-on' : ''}"></span>`).join('') + '</span></div>').join('') + '</div>'
+            + (others.length ? '<div class="wow-key-alts"><span class="wow-key-alts-h">Alts</span>' + others.slice(0, 8).map(c => `<span>${api.esc(c.name)} <span class="num">+${Number(c.keystone.level) || 0}</span> ${api.esc(c.keystone.name || '')}</span>`).join('') + '</div>' : '')
             + (me ? '' : `<p class="wow-cell-note">${api.esc(status(api))}</p>`);
     }
 
@@ -240,9 +240,9 @@
         ui.alts.innerHTML = '<div class="wow-alt is-head"><span>Character</span><span>Item level</span><span>Gold</span><span>Key</span><span>Vault</span></div>'
             + chars.map(c => `<div class="wow-alt${c.current ? ' is-current' : ''}">`
                 + `<span class="wow-alt-name">${api.esc(c.name)}<span class="wow-alt-sub">${api.esc([c.level ? `${c.level}` : '', c.realm || ''].filter(Boolean).join(' · '))}</span></span>`
-                + `<span class="num">${c.ilvl != null ? Math.round(c.ilvl) : '—'}</span><span class="num">${c.gold != null ? fmt(c.gold) : '—'}</span>`
-                + `<span class="num">${c.keystone ? `+${c.keystone.level}` : '—'}</span>`
-                + `<span class="num">${Object.values(c.vault || {}).reduce((a, b) => a + b, 0)} / 9</span></div>`).join('');
+                + `<span class="num">${c.ilvl != null ? (Math.round(Number(c.ilvl)) || 0) : '—'}</span><span class="num">${c.gold != null ? fmt(c.gold) : '—'}</span>`
+                + `<span class="num">${c.keystone ? `+${Number(c.keystone.level) || 0}` : '—'}</span>`
+                + `<span class="num">${Object.values(c.vault || {}).reduce((a, b) => a + (Number(b) || 0), 0)} / 9</span></div>`).join('');
     }
 
     function drawAll(api) {

@@ -300,27 +300,41 @@ get_apk() {
     echo -e "\n${CYAN}=== Download Android APK ===${NC}"
     write_color "[*] Fetching latest release from GitHub API..." "$CYAN"
     
-    LATEST_JSON=$(curl -s -H "Accept: application/vnd.github+json" "$API_URL/releases")
-    if echo "$LATEST_JSON" | grep -q '"message": "Not Found"'; then
-        write_color "  [-] No releases found on GitHub." "$YELLOW"
-        read -p "Press Enter to return to menu..."
-        return
-    fi
-    
-    # Extract browser_download_url using grep/sed since jq might not be installed
-    DOWNLOAD_URL=$(echo "$LATEST_JSON" | grep -o '"browser_download_url": *"[^"]*apk"' | head -1 | cut -d'"' -f4)
-    FILE_NAME=$(basename "$DOWNLOAD_URL" 2>/dev/null || echo "Detent.apk")
-    
-    if [ -n "$DOWNLOAD_URL" ]; then
+    LATEST_JSON=$(curl -fsS -H "Accept: application/vnd.github+json" "$API_URL/releases") || LATEST_JSON=""
+    # The newest stable release's Detent-<tag>.apk: never a draft or pre-release (H25).
+    APK_TAG=$(printf '%s' "$LATEST_JSON" | python3 -c '
+import json, re, sys
+try:
+    releases = json.load(sys.stdin)
+except ValueError:
+    releases = []
+for r in releases if isinstance(releases, list) else []:
+    tag = r.get("tag_name", "")
+    if r.get("draft") or r.get("prerelease") or not re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+", tag):
+        continue
+    if any(a.get("name") == f"Detent-{tag}.apk" for a in r.get("assets", [])):
+        print(tag)
+        break
+' 2>/dev/null)
+
+    if [ -n "$APK_TAG" ]; then
+        FILE_NAME="Detent-$APK_TAG.apk"
         write_color "  [+] Found APK: $FILE_NAME" "$GREEN"
-        
         SAVE_DIR="$HOME/Downloads"
-        write_color "[*] Downloading to $SAVE_DIR/$FILE_NAME ..." "$CYAN"
-        curl -L "$DOWNLOAD_URL" -o "$SAVE_DIR/$FILE_NAME"
-        
-        write_color "[+] APK Downloaded successfully!" "$GREEN"
+        TMP_APK=$(mktemp -d)
+        write_color "[*] Downloading and checking it against SHA256SUMS..." "$CYAN"
+        if curl -fsSL "$RELEASES_URL/$APK_TAG/$FILE_NAME" -o "$TMP_APK/$FILE_NAME" \
+            && curl -fsSL "$RELEASES_URL/$APK_TAG/SHA256SUMS" -o "$TMP_APK/SHA256SUMS" \
+            && (cd "$TMP_APK" && awk -v f="$FILE_NAME" '$2 == f' SHA256SUMS | sha256sum -c --status -); then
+            mkdir -p "$SAVE_DIR"
+            mv "$TMP_APK/$FILE_NAME" "$SAVE_DIR/$FILE_NAME"
+            write_color "[+] APK downloaded and checked: $SAVE_DIR/$FILE_NAME" "$GREEN"
+        else
+            write_color "  [-] The download failed or does not match SHA256SUMS; nothing was kept." "$RED"
+        fi
+        rm -rf "$TMP_APK"
     else
-        write_color "  [-] Latest release does not contain an APK asset." "$RED"
+        write_color "  [-] No stable release with an APK was found." "$RED"
     fi
     read -p "Press Enter to return to menu..."
 }

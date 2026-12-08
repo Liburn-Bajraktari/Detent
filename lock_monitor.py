@@ -129,6 +129,11 @@ def session_locked(flags: int) -> bool:
 if sys.platform.startswith("linux"):
 
     _SS_IFACE     = "org.freedesktop.ScreenSaver"
+    # Only the screen lockers may say the screen locked or unlocked: with no
+    # sender given, any program on the session bus could (H6). dbus-python
+    # follows each well-known name to whoever owns it now.
+    SCREENSAVER_SENDERS = ("org.freedesktop.ScreenSaver", "org.gnome.ScreenSaver", "org.cinnamon.ScreenSaver",
+                           "org.mate.ScreenSaver", "org.xfce.ScreenSaver")
     _LOGIND_BUS   = "org.freedesktop.login1"
     _LOGIND_PATH  = "/org/freedesktop/login1/session/auto"
     _LOGIND_IFACE = "org.freedesktop.login1.Session"
@@ -235,22 +240,23 @@ if sys.platform.startswith("linux"):
 
         def _subscribe_screensaver(self) -> None:
             """
-            Subscribe to org.freedesktop.ScreenSaver.ActiveChanged on the session bus.
-            path=None, bus_name=None → match any sender, any path.
-            This catches KDE (/ScreenSaver and /org/freedesktop/ScreenSaver),
-            GNOME (/org/gnome/ScreenSaver), Cinnamon, XFCE, etc.
+            Subscribe to org.freedesktop.ScreenSaver.ActiveChanged on the session bus,
+            from the desktops' screen lockers only (SCREENSAVER_SENDERS), any path:
+            KDE (/ScreenSaver and /org/freedesktop/ScreenSaver), GNOME
+            (/org/gnome/ScreenSaver), Cinnamon, XFCE, etc.
             """
-            try:
-                self._session_bus.add_signal_receiver(
-                    handler_function=self._on_screensaver_active,
-                    signal_name="ActiveChanged",
-                    dbus_interface=_SS_IFACE,
-                    bus_name=None,
-                    path=None,
-                )
-                logger.debug("lock-monitor: subscribed to ScreenSaver.ActiveChanged (session bus)")
-            except Exception as exc:
-                logger.warning("lock-monitor: screensaver subscription failed: %s", exc)
+            for sender in SCREENSAVER_SENDERS:
+                try:
+                    self._session_bus.add_signal_receiver(
+                        handler_function=self._on_screensaver_active,
+                        signal_name="ActiveChanged",
+                        dbus_interface=_SS_IFACE,
+                        bus_name=sender,
+                        path=None,
+                    )
+                except Exception as exc:
+                    logger.warning("lock-monitor: screensaver subscription (%s) failed: %s", sender, exc)
+            logger.debug("lock-monitor: subscribed to ScreenSaver.ActiveChanged (session bus)")
 
         def _subscribe_logind(self) -> None:
             try:

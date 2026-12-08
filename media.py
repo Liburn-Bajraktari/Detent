@@ -22,6 +22,8 @@ import logging
 import math
 import os
 import re
+import stat
+import secrets
 import shutil
 import subprocess
 import sys
@@ -666,15 +668,18 @@ def public_media(p: dict, art_url: str) -> dict:
 
 
 # ── Covers ───────────────────────────────────────────────────────────────────
-# A file:// cover is served from disk by /api/local_art; a data: URI (Jellium
-# sends a 384 KB one) is decoded once per track and served from memory, so it
-# no longer rides in every sys_data. http(s) covers go to the page as they are.
+# A file:// cover is read once (a regular file, not a link, at most
+# COVER_MAX_BYTES, a JPEG/PNG/WebP/GIF by its first bytes) and served from
+# memory: a player names any path it likes, and the route used to serve that
+# path from disk, /etc/passwd or an SVG with script alike (audit #16). A data:
+# URI (Jellium sends a 384 KB one) is decoded once per track the same way, so
+# it no longer rides in every sys_data. http(s) covers go to the page as they are.
 
 COVER_MAX_BYTES = 4 * 1024 * 1024
 COVER_TYPES = ("image/jpeg", "image/png", "image/webp", "image/gif")   # no SVG: it can carry script
 ART_WAIT_S = 6.0          # a player may write the cover file, or name it, after the title
 
-_last_mpris_path = ""
+_file_seen: tuple = ("", 0, 0, "")      # (path, mtime_ns, size, h) of the file cover read last
 _cover: tuple = ("", "", b"", "")       # (key, h, data, mime); swapped whole, read by the art route
 _art_wait = {"key": "", "since": 0.0, "active": False}
 _full_art = {"key": "", "raw": ""}      # a poll's cut-short cover URL, fetched whole once per track
@@ -736,13 +741,19 @@ def _image_type(data: bytes) -> str:
         return "image/jpeg"
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
     return ""
 
 
 def _get_capped(session, url: str, cap: int) -> bytes:
-    with session.get(url, timeout=PAGE_COVER_TIMEOUT_S, stream=True,
+    # No redirects: the host was checked, a redirect could lead anywhere,
+    # the LAN included (H13). A 3xx is a failure like any other.
+    with session.get(url, timeout=PAGE_COVER_TIMEOUT_S, stream=True, allow_redirects=False,
                      headers={"User-Agent": "Detent"}) as r:
         r.raise_for_status()
+        if r.is_redirect or r.status_code != 200:
+            raise ValueError(f"{url} answered {r.status_code}")
         data = b""
         for chunk in r.iter_content(64 * 1024):
             data += chunk
@@ -791,7 +802,7 @@ def _page_cover(page: str) -> tuple | None:
 def resolve_art(p: dict) -> str:
     """The cover URL for the page: '' for none, 'WAITING' while a new track's
     cover may still appear (the page keeps the previous one meanwhile)."""
-    global _last_mpris_path, _cover
+    global _cover
     raw, key = p.get("art") or "", _art_key(p)
     if raw.startswith("data:") and _cover[0] == key:
         _art_wait["active"] = False
@@ -811,17 +822,10 @@ def resolve_art(p: dict) -> str:
         _art_wait["active"] = False
         return _data_cover(key, raw)
     if raw.startswith("file://"):
-        path = urllib.parse.unquote(urllib.parse.urlsplit(raw).path)
-        try:
-            st = os.stat(path)
-        except OSError:
-            st = None
-        if st and st.st_size > 0:
+        url = _file_cover(key, urllib.parse.unquote(urllib.parse.urlsplit(raw).path))
+        if url:
             _art_wait["active"] = False
-            _last_mpris_path = path
-            song = f"{p['artist']}-{p['title']}"
-            return "/api/local_art?h=" + hashlib.md5(
-                (song + str(st.st_mtime) + str(st.st_size)).encode()).hexdigest()
+            return url
     elif raw.startswith(("http://", "https://")):
         _art_wait["active"] = False
         return raw
@@ -833,9 +837,41 @@ def resolve_art(p: dict) -> str:
     return "WAITING" if _art_wait["active"] else ""
 
 
-def get_last_mpris_art_path() -> str:
-    """Return the filesystem path of the last-seen MPRIS album art."""
-    return _last_mpris_path
+def _file_cover(key: str, path: str) -> str:
+    """A cover file read into the store: its URL, or "" (not there yet, or not a picture)."""
+    global _cover, _file_seen
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return ""
+    if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= COVER_MAX_BYTES:
+        return ""
+    seen_path, mtime, size, h = _file_seen
+    if (seen_path, mtime, size) == (path, st.st_mtime_ns, st.st_size) and _cover[1] == h:
+        _cover = (key, *_cover[1:])
+        return f"/api/local_art?h={h}"
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_BINARY", 0))
+    except OSError:
+        return ""
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or not 0 < fst.st_size <= COVER_MAX_BYTES:
+            return ""
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read(COVER_MAX_BYTES + 1)
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+    mime = _image_type(data)
+    if not mime or len(data) > COVER_MAX_BYTES:
+        return ""
+    h = hashlib.md5(data).hexdigest()
+    _cover = (key, h, data, mime)
+    _file_seen = (path, fst.st_mtime_ns, fst.st_size, h)
+    return f"/api/local_art?h={h}"
 
 
 def is_mpris_burst_active() -> bool:
@@ -876,8 +912,21 @@ POLL_CUT = 512
 _POLL_FIELDS = ["{{playerInstance}}", "{{status}}", "{{artist}}", "{{title}}", "{{xesam:album}}",
                 f"{{{{trunc(xesam:url, {POLL_CUT})}}}}", f"{{{{trunc(mpris:artUrl, {POLL_CUT})}}}}",
                 "{{position}}", "{{mpris:length}}", "{{mpris:trackid}}"]
-_POLL_FORMATS = ["|||".join(_POLL_FIELDS),
-                 "|||".join(re.sub(r"trunc\((.*), \d+\)", r"\1", f) for f in _POLL_FIELDS)]
+# A record and its fields are marked with control characters and a nonce made
+# for each poll, never a fixed "|||" and a line break: a title with those in it
+# made up a player of its own, cover path and all (audit #17).
+_POLL_TEMPLATES = [_POLL_FIELDS, [re.sub(r"trunc\((.*), \d+\)", r"\1", f) for f in _POLL_FIELDS]]
+_INSTANCE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}")
+
+
+def valid_instance(instance) -> bool:
+    """A player's bus name after org.mpris.MediaPlayer2.: no option, no path, no space."""
+    return isinstance(instance, str) and _INSTANCE_RE.fullmatch(instance) is not None
+
+
+def _poll_format(level: int, nonce: str) -> tuple[str, str, str, str]:
+    start, sep, end = f"\x1e{nonce}<", f"\x1f{nonce}|", f">{nonce}\x1d"
+    return start + sep.join(_POLL_TEMPLATES[level]) + end, start, sep, end
 _poll = {"format": 0}
 CAPS_REFRESH_S = 15.0
 _caps_cache: dict[str, tuple[str, float, dict]] = {}   # instance → (track, read at, caps)
@@ -894,6 +943,8 @@ def _playerctl_path() -> str | None:
 
 def _bus_props(instance: str, iface: str, props: list[str]) -> list[str] | None:
     """Raw property values through busctl (one process), else gdbus."""
+    if not valid_instance(instance):
+        return None
     bus = MPRIS_PREFIX + instance
     if shutil.which("busctl"):
         try:
@@ -946,8 +997,10 @@ def _poll_identity(instance: str) -> str:
 
 
 def _playerctl_art(instance: str) -> str:
+    if not valid_instance(instance):
+        return ""
     playerctl = _playerctl_path()
-    if not (playerctl and instance):
+    if not playerctl:
         return ""
     try:
         return subprocess.check_output([playerctl, "-p", instance, "metadata", "mpris:artUrl"],
@@ -956,13 +1009,15 @@ def _playerctl_art(instance: str) -> str:
         return ""
 
 
-def parse_poll_line(line: str) -> dict | None:
-    parts = line.split("|||")
+def parse_poll_line(line: str, sep: str = "|||") -> dict | None:
+    parts = line.split(sep)
     if len(parts) != len(_POLL_FIELDS):
         return None
-    instance, status, artist, title, album, url, art, pos, length, trackid = (s.strip() for s in parts)
+    # A line break inside a value is the player's text, never a record of its own.
+    instance, status, artist, title, album, url, art, pos, length, trackid = (
+        " ".join(s.split("\n")).strip() for s in parts)
     trackid = trackid.strip("'")     # playerctl quotes object paths
-    if not instance:
+    if not valid_instance(instance):
         return None
     sid = "playerctl:" + instance
     return _record(
@@ -980,21 +1035,21 @@ def poll_mpris_players() -> list[dict]:
     if not playerctl:
         return []
     while True:
+        fmt, start, sep, end = _poll_format(_poll["format"], secrets.token_hex(8))
         try:
-            r = subprocess.run(
-                [playerctl, "-a", "metadata", "--format", _POLL_FORMATS[_poll["format"]]],
-                capture_output=True, timeout=2)
+            r = subprocess.run([playerctl, "-a", "metadata", "--format", fmt], capture_output=True, timeout=2)
         except (subprocess.SubprocessError, OSError) as e:
             logger.debug(f"playerctl poll: {e}")
             return []
-        if b"unknown template function" in r.stderr and _poll["format"] + 1 < len(_POLL_FORMATS):
+        if b"unknown template function" in r.stderr and _poll["format"] + 1 < len(_POLL_TEMPLATES):
             _poll["format"] += 1     # playerctl before 2.4: no trunc()
             continue
         break
     out = r.stdout.decode(errors="replace")   # empty (exit 1) when no player runs
     players = []
-    for line in out.splitlines():
-        p = parse_poll_line(line)
+    records = re.findall(re.escape(start) + r"(.*?)" + re.escape(end), out, re.S)
+    for line in records:
+        p = parse_poll_line(line, sep)
         if p is None or p["status"] not in LIVE:
             continue
         p["name"] = player_name(p["instance"], _poll_identity(p["instance"]))
@@ -1006,6 +1061,8 @@ def poll_mpris_players() -> list[dict]:
 
 
 def playerctl_command(instance: str, *args: str) -> bool:
+    if instance and not valid_instance(instance):
+        return False
     playerctl = _playerctl_path()
     if not playerctl:
         return False
@@ -1019,7 +1076,7 @@ def playerctl_command(instance: str, *args: str) -> bool:
 
 def playerctl_position(instance: str) -> float | None:
     playerctl = _playerctl_path()
-    if not (playerctl and instance):
+    if not (playerctl and valid_instance(instance)):
         return None
     try:
         out = subprocess.check_output([playerctl, "-p", instance, "position"],

@@ -75,6 +75,14 @@ _KEY_ALIASES: dict[str, str] = {
 }
 
 
+
+def powershell_exe() -> str:
+    """Windows PowerShell by its full path: a bare "powershell" is looked for in
+    the working folder and PATH first, where anyone could put one (H8)."""
+    import ntpath
+    root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    return ntpath.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+
 def key_name(key: str) -> str:
     """The evdev name for a recorded key, old browser-style names included."""
     name = str(key).upper()
@@ -293,7 +301,7 @@ class AppEnumerator:
                     "} | ConvertTo-Json -Compress"
                 )
                 out = subprocess.check_output(
-                    ["powershell", "-NoProfile", "-Command", ps],
+                    [powershell_exe(), "-NoProfile", "-Command", ps],
                     stderr=subprocess.DEVNULL, timeout=12,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),   # no console flashing up
                 ).decode("utf-8-sig", errors="replace").strip()   # -sig: a byte order mark would stop json

@@ -43,6 +43,14 @@ def _line(instance="firefox.instance_9", status="Playing", artist="Artist", titl
     return "|||".join([instance, status, artist, title, album, url, art, pos, length, trackid])
 
 
+def _poll_out(fmt, *lines):
+    """playerctl's output for `fmt` (the poll's own markers), one record per "|||" line."""
+    start, rest = fmt.split("{{playerInstance}}", 1)
+    sep = rest.split("{{status}}", 1)[0]
+    end = fmt.rsplit("{{mpris:trackid}}", 1)[1]
+    return "".join(start + sep.join(line.split("|||")) + end + "\n" for line in lines)
+
+
 def test_poll_line_reads_player_position_and_length():
     p = media.parse_poll_line(_line())
     assert (p["status"], p["app"], p["position"], p["length"]) == ("Playing", "firefox", 61.0, 245.0)
@@ -65,8 +73,8 @@ def test_poll_reads_every_player_and_falls_back_without_trunc():
         calls.append(cmd[-1])
         if "trunc(" in cmd[-1]:   # playerctl before 2.4
             return MagicMock(stdout=b"", stderr=b"Could not execute command: unknown template function: trunc")
-        out = _line() + "\n" + _line(instance="spotify", status="Paused", title="Song") + "\n" \
-            + _line(instance="vlc", status="Stopped") + "\n"
+        out = _poll_out(cmd[-1], _line(), _line(instance="spotify", status="Paused", title="Song"),
+                        _line(instance="vlc", status="Stopped"))
         return MagicMock(stdout=out.encode(), stderr=b"")
 
     with patch.object(media, "_playerctl_path", return_value="/usr/bin/playerctl"), \
@@ -817,3 +825,114 @@ def test_an_smtc_type_whose_package_is_not_installed_reads_as_unknown():
             raise ModuleNotFoundError("No module named 'winrt.windows.media'")
     assert media._winrt_enum(Info(), "playback_type") is None
     assert media._winrt_enum(types.SimpleNamespace(playback_type=2), "playback_type") == 2
+
+
+# ── Audit #16: a file:// cover is read once, a picture only, served from memory ──
+
+FILE_PNG = b"\x89PNG\r\n\x1a\n" + bytes(200)
+
+
+def _file_art(path, id="f"):
+    return _p(id=id, title=f"T{id}", art="file://" + str(path))
+
+
+def test_a_file_cover_is_read_into_memory_and_served_as_what_it_is(tmp_path):
+    cover = tmp_path / "cover.png"
+    cover.write_bytes(FILE_PNG)
+    url = media.resolve_art(_file_art(cover))
+    assert url.startswith("/api/local_art?h=")
+    assert media.get_cover(url.split("h=")[1]) == (FILE_PNG, "image/png")
+    with patch.object(media.os, "open", side_effect=AssertionError("read again")):
+        assert media.resolve_art(_file_art(cover)) == url          # unchanged: not read again
+
+
+def test_files_that_are_not_pictures_are_never_served(tmp_path):
+    secret = tmp_path / "config.json"
+    secret.write_text('{"spot_secret": "x"}')
+    svg = tmp_path / "evil.svg"
+    svg.write_text("<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>")
+    html = tmp_path / "evil.png"
+    html.write_text("<html><script>alert(1)</script></html>")
+    huge = tmp_path / "huge.png"
+    huge.write_bytes(FILE_PNG + bytes(media.COVER_MAX_BYTES))
+    link = tmp_path / "link.png"
+    good = tmp_path / "good.png"
+    good.write_bytes(FILE_PNG)
+    link.symlink_to(good)
+    for i, path in enumerate(("/etc/passwd", secret, svg, html, huge, link, tmp_path)):
+        url = media.resolve_art(_file_art(path, id=f"x{i}"))
+        assert url in ("", "WAITING"), path
+        assert media.get_cover(media._cover[1]) is None or media._cover[0] != media._art_key(_file_art(path, id=f"x{i}"))
+
+
+def test_the_last_file_path_is_no_longer_kept_for_the_art_route():
+    assert not hasattr(media, "get_last_mpris_art_path")
+
+
+
+# ── Audit #17: a title cannot forge a player ──────────────────────────────────
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="MPRIS is Linux only")
+def test_a_title_with_line_breaks_and_separators_is_one_player():
+    # The rest of the forged line is the player's own album, url, cover…: one more record.
+    forged = "x\nspotify|||Playing|||a|||t"
+    seen = []
+
+    def run(cmd, **kw):
+        seen.append(cmd[-1])
+        fmt = cmd[-1]
+        start, rest = fmt.split("{{playerInstance}}", 1)
+        sep, end = rest.split("{{status}}", 1)[0], fmt.rsplit("{{mpris:trackid}}", 1)[1]
+        fields = ["firefox.instance_9", "Playing", "Artist", forged, "alb", "u", "file:///etc/passwd",
+                  "61000000", "245000000", "'/t/1'"]
+        return MagicMock(stdout=(start + sep.join(fields) + end + "\n").encode(), stderr=b"")
+
+    with patch.object(media, "_playerctl_path", return_value="/usr/bin/playerctl"), \
+         patch.object(media.subprocess, "run", side_effect=run), \
+         patch.object(media, "_bus_props", return_value=None), \
+         patch.dict(media._poll, {"format": 0}):
+        players = media.poll_mpris_players()
+        again = media.poll_mpris_players()
+    assert [p["instance"] for p in players] == ["firefox.instance_9"]
+    assert players[0]["title"] == "x spotify|||Playing|||a|||t"
+    assert [p["instance"] for p in again] == ["firefox.instance_9"]
+    assert seen[0] != seen[1]                       # fresh markers each poll: a title cannot guess them
+
+
+def test_player_instances_must_be_bus_name_segments():
+    for bad in ("-p", "a b", "../x", "x;y", "", "a\nb", "x" * 300):
+        assert not media.valid_instance(bad), bad
+        assert media.playerctl_command(bad, "play") is False
+        assert media._playerctl_art(bad) == ""
+        assert media._bus_props(bad, "org.mpris.MediaPlayer2", ["Identity"]) is None
+    for good in ("spotify", "firefox.instance_9", "chromium.instance12345", "plasma-browser-integration"):
+        assert media.valid_instance(good)
+
+
+def test_cover_fetches_never_follow_a_redirect():
+    """H13: the CDN host is checked once; a redirect could point anywhere."""
+    asked = []
+
+    class Res:
+        status_code, is_redirect = 302, True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, n):
+            return iter([b"x"])
+
+    class Session:
+        def get(self, url, **kw):
+            asked.append(kw.get("allow_redirects"))
+            return Res()
+
+    with pytest.raises(ValueError):
+        media._get_capped(Session(), "https://static-cdn.jtvnw.net/x.png", 100)
+    assert asked == [False]

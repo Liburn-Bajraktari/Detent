@@ -188,12 +188,17 @@ final class AppUpdater {
         }
 
         emit("verifying");
-        checkArchive(apk);
+        try {
+            checkArchive(apk, tag);
+        } catch (UpdateError e) {
+            apk.delete();                   // never left behind for a later install (H12)
+            throw e;
+        }
         return apk;
     }
 
     @SuppressWarnings("deprecation")
-    private void checkArchive(File apk) throws UpdateError {
+    private void checkArchive(File apk, String tag) throws UpdateError {
         PackageManager pm = activity.getPackageManager();
         int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
                 ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
@@ -205,12 +210,17 @@ final class AppUpdater {
         if (versionCode(archive) <= ownVersionCode(activity)) {
             throw new UpdateError("not_newer", "This version is already installed");
         }
+        // The release asked for, not another one served under its name (H12).
+        if (archive.versionName == null || !("v" + archive.versionName).equals(tag)) {
+            throw new UpdateError("wrong_version", "The APK is version " + archive.versionName + ", not " + tag);
+        }
         try {
             PackageInfo own = pm.getPackageInfo(activity.getPackageName(), flags);
             Set<String> mine = signerHashes(own), theirs = signerHashes(archive);
-            // Some Android versions omit an archive's signers; the system still
-            // checks them when it installs, so only a known mismatch stops here.
-            if (!theirs.isEmpty() && !theirs.equals(mine)) {
+            // Android 9+ reads an archive's signers: none is a failure (H12). Older
+            // versions may omit them; the system still checks them when it installs.
+            boolean unknown = theirs.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P;
+            if (unknown || (!theirs.isEmpty() && !theirs.equals(mine))) {
                 throw new UpdateError("wrong_signer", "The APK is signed by another key");
             }
         } catch (PackageManager.NameNotFoundException e) {

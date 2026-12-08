@@ -309,11 +309,34 @@ def test_a_windows_app_shows_its_programs_icon_extracted_once(tmp_path, monkeypa
         Path(out).write_bytes(app_audio.PNG_MAGIC + b"\0" * 32)
         return True
     monkeypatch.setattr(app_audio, "_win_icon_png", extract)
-    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(app_audio, "ICON_CACHE_DIR", str(tmp_path / "icons"))
     monkeypatch.setattr(app_audio, "_icons", {})
     with patch.object(sys, "platform", "win32"):
         path = app_audio.icon_path("firefox", groups["firefox"]["icons"])
-        assert path == str(tmp_path / "touch-dashboard-icons" / "firefox.png")
+        assert path == str(tmp_path / "icons" / "firefox.png")       # the data folder, not %TEMP% (H14)
         assert app_audio.icon_path("firefox") == path                       # the route: from the cache
         assert app_audio.icon_path("system", []) is None                     # no program, no icon
     assert made == ["C:\\Program Files\\firefox.exe"]
+
+
+
+def test_icons_are_served_only_as_pngs_and_never_through_a_link(tmp_path):
+    """H14: what the route sends is read again: a PNG, a regular file, not a link."""
+    png = tmp_path / "a.png"
+    png.write_bytes(app_audio.PNG_MAGIC + b"\0" * 32)
+    assert app_audio.icon_bytes(str(png)) == png.read_bytes()
+    link = tmp_path / "b.png"
+    link.symlink_to(png)
+    assert app_audio.icon_bytes(str(link)) is None
+    svg = tmp_path / "c.png"
+    svg.write_text("<svg/>")
+    assert app_audio.icon_bytes(str(svg)) is None
+    big = tmp_path / "d.png"
+    big.write_bytes(app_audio.PNG_MAGIC + b"\0" * app_audio.ICON_MAX_BYTES)
+    assert app_audio.icon_bytes(str(big)) is None
+
+
+def test_the_windows_icon_cache_is_in_the_data_folder(monkeypatch):
+    monkeypatch.setenv("APPDATA", r"C:\Users\me\AppData\Roaming")
+    import importlib
+    assert "touch-dashboard" in app_audio._default_icon_dir() and "Temp" not in app_audio._default_icon_dir()

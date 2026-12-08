@@ -201,7 +201,7 @@ def next_shot():
     with urllib.request.urlopen(f"{opts.url}/demo/moment/{MOMENTS.get(current['name'], 'raid')}", timeout=5) as r:
         if not json.load(r).get("ok"):
             sys.exit(f"{opts.url} is not scripts/wow_demo.py")
-    view.load_uri(opts.url)
+    view.load_uri(f"{opts.url}/demo/admin")    # the admin cookie, then the page
 
 
 view.connect("load-changed", loaded)

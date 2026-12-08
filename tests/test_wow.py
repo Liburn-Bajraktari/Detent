@@ -54,8 +54,16 @@ class FakeClip:
         return self.works
 
 
+class InFront(wow_addons.screen.NoScreen):
+    """WoW is the window in front; its pixels cannot be read (no companion box)."""
+
+    def front(self):
+        return True
+
+
 def make(settings=None, clip=None, ready=True, **kw):
     keys = FakeKeys()
+    kw.setdefault("screen", InFront())
     core = WowAddons(wow_addons.discover(), send_keys=keys, keys_ready=lambda: ready,
                      clipboard=clip or FakeClip(), sleep=lambda s: None, **kw)
     core.configure(settings or {})
@@ -365,7 +373,7 @@ def wow(app, monkeypatch):
     monkeypatch.setattr(server.wow, "keys_ready", lambda: True)
     monkeypatch.setattr(server.wow, "clipboard", clip)
     monkeypatch.setattr(server.wow, "sleep", lambda s: None)
-    monkeypatch.setattr(server.wow, "screen", wow_addons.screen.NoScreen())
+    monkeypatch.setattr(server.wow, "screen", InFront())
     yield keys, clip
     server.wow.configure(settings)
     server.wow._state = state
@@ -447,3 +455,176 @@ def test_the_page_stays_under_the_lock_screen_and_dialogs():
     html = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
     lock = int(re.search(r"#lock-overlay\s*\{[^}]*?z-index:\s*(\d+)", html).group(1))
     assert z < lock and z < 99999
+
+
+
+# ── Audit #8 / #10: nothing is pressed unless WoW is known to be in front ─────
+
+class _Flip(wow_addons.screen.NoScreen):
+    """front() answers from a list (then its last value); beacon() always shows."""
+
+    def __init__(self, fronts, beacon=None):
+        self.fronts, self.calls, self._beacon = list(fronts), 0, beacon
+
+    def front(self):
+        self.calls += 1
+        return self.fronts.pop(0) if len(self.fronts) > 1 else self.fronts[0]
+
+    def beacon(self):
+        return self._beacon
+
+
+def test_an_unknown_front_window_types_nothing():
+    """NoScreen, no DISPLAY, a Wayland-native Wine: which window is in front cannot be told."""
+    for screen in (wow_addons.screen.NoScreen(), _Flip([None])):
+        clip = FakeClip()
+        core, keys = make(clip=clip, screen=screen)
+        with pytest.raises(CommandError) as e:
+            core.run("wow_say", {"text": "hello; echo test"})
+        assert e.value.reason == "not_front"
+        assert keys.pressed == [] and clip.history == []
+
+
+def test_typing_blind_is_the_pcs_choice_and_off_by_default():
+    core, keys = make(screen=wow_addons.screen.NoScreen())
+    assert core.settings()["type_blind"] is False
+    core.configure({"type_blind": True})
+    core.run("wow_say", {"text": "hello"})
+    assert keys.pressed == CHAT
+    assert "type_blind" in wow_addons.ADMIN_ONLY_KEYS
+
+
+def test_typing_stops_when_another_window_comes_to_the_front_mid_command():
+    clip = FakeClip()
+    screen = _Flip([True, True, False])          # the check before the command, the first key, then gone
+    core, keys = make(clip=clip, screen=screen)
+    with pytest.raises(CommandError) as e:
+        core.run("wow_say", {"text": "hello"})
+    assert e.value.reason == "not_front"
+    assert keys.pressed == [("KEY_ENTER",)]       # never Ctrl+V or the second Enter
+    assert clip.text == "what the player had copied"
+
+
+def test_a_slot_key_is_not_pressed_once_wow_left_the_front():
+    screen = _Flip([True, False])
+    core, keys = make({"keybinds": {"F1": {"cmd": "raid_pull", "args": {"seconds": 10}}}}, screen=screen)
+    with pytest.raises(CommandError) as e:
+        core.run("raid_pull", {"seconds": 10})
+    assert e.value.reason == "not_front" and keys.pressed == []
+
+
+# ── Audit #9 / #27 / H22: only a real note leaves the PC's clipboard ──────────
+
+SECRETS_ON_CLIPBOARD = (
+    "Name: Prod DB\nPassword: secret123\nAPI Key: k123",
+    "apiVersion: v1\nkind: Secret\nmetadata:\n  name: prod-db\ndata:\n  password: c2VjcmV0",
+    "EncounterID: 1\nuser: admin\npassword: hunter2",
+    "time: 12\npassword: hunter2",
+)
+
+
+def test_text_that_only_looks_like_a_note_header_is_not_a_note():
+    for text in SECRETS_ON_CLIPBOARD:
+        assert nsrt.parse_note(text) is None, text
+
+
+def test_a_device_pasting_the_pcs_clipboard_gets_nothing_but_a_note(app, wow):
+    keys, clip = wow
+    for secret in SECRETS_ON_CLIPBOARD:
+        clip.text = secret
+        with _device(app, _paired_token()) as ws:
+            _receive_until(ws, "wow_state")
+            ws.send_json({"type": "wow_addon_action", "command": "nsrt_paste"})
+            ack = _receive_until(ws, "wow_cmd_ack")["data"]
+            assert ack["status"] == "error" and ack["reason"] == "empty", secret
+    clip.text = NOTE
+    with _device(app, _paired_token()) as ws:
+        _receive_until(ws, "wow_state")
+        ws.send_json({"type": "wow_addon_action", "command": "nsrt_paste"})
+        assert _receive_until(ws, "wow_cmd_ack")["data"]["status"] == "sent"
+
+
+def test_field_parsing_is_linear():
+    start = time.perf_counter()
+    nsrt._fields("a:;" * 100000)
+    nsrt.parse_note(("time:1;text:x;" + "a:;" * 5000 + "\n") * 4)
+    assert time.perf_counter() - start < 0.5
+
+
+def test_a_file_full_of_notes_offers_a_bounded_number():
+    body = "".join(f'["n{i}"] = "time:{i % 60};text:x{i}",\n' for i in range(5000))
+    data = nsrt.load_saved_variables("NSRT = {\n" + body + "}\n")
+    assert len(data["notes"]) <= nsrt.MAX_NOTES
+
+
+def test_a_pasted_note_asks_battle_net_for_a_bounded_number_of_spells():
+    note = "\n".join(f"time:{i % 60};spellid:{100000 + i};text:x" for i in range(800))
+    parsed = nsrt.parse_note(note)
+    spells = {e["spell"] for e in parsed["timed"] if e["spell"]}
+    assert len(spells) <= nsrt.MAX_SPELLS
+
+
+# ── H19: installing the companion writes files, never through links ───────────
+
+def test_installing_the_companion_never_writes_through_a_link(tmp_path):
+    root = tmp_path / "_retail_" / "Interface" / "AddOns"
+    root.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    victim = outside / "victim.txt"
+    victim.write_text("keep me")
+    target = root / "TouchDashboard"
+    target.mkdir()
+    (target / "TouchDashboard.lua").symlink_to(victim)
+    core, _ = make({"wow_path": str(tmp_path)})
+    core.poll()
+    core.install_companion()
+    assert victim.read_text() == "keep me"
+    lua = target / "TouchDashboard.lua"
+    assert lua.is_file() and not lua.is_symlink()
+
+
+def test_the_companion_folder_itself_must_not_be_a_link(tmp_path):
+    root = tmp_path / "_retail_" / "Interface" / "AddOns"
+    root.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (root / "TouchDashboard").symlink_to(elsewhere, target_is_directory=True)
+    core, _ = make({"wow_path": str(tmp_path)})
+    core.poll()
+    with pytest.raises(CommandError, match="failed"):
+        core.install_companion()
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_quick_sim_opens_one_tab_per_press_not_a_storm(monkeypatch):
+    """H20: a tablet repeating sim_quick cannot keep opening browser tabs on the PC."""
+    from wow_addons.modules import utility
+    monkeypatch.setattr(utility, "_last_open", [float("-inf")])
+    calls = []
+    ctx = type("Ctx", (), {"open_url": lambda self, url: calls.append(url)})()
+    utility._quick_sim(ctx, {})
+    with pytest.raises(CommandError, match="busy"):
+        utility._quick_sim(ctx, {})
+    assert calls == [utility.RAIDBOTS_QUICK_SIM]
+
+
+def test_linux_clipboard_writes_are_marked_sensitive_where_wl_copy_can(monkeypatch):
+    """H21: like Windows, nothing the dashboard puts there lands in a clipboard history."""
+    from wow_addons import clipboard
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setattr(clipboard.shutil, "which", lambda name: "/usr/bin/" + name)
+    for helps, expect in ((b"    --sensitive\\t\\tHint that the content is sensitive.", True), (b"-t, --type", False)):
+        monkeypatch.setattr(clipboard, "_sensitive", {})
+        monkeypatch.setattr(clipboard.subprocess, "run",
+                            lambda cmd, **kw: type("R", (), {"stdout": helps, "stderr": b""})())
+        copy, _ = clipboard._linux_tools()
+        assert ("--sensitive" in copy) is expect
+
+
+def test_envelope_flags_never_carry_letters_inside_a_version():
+    """H23: the addon reads "r" and "b" anywhere in the flags."""
+    flags = wow_addons._envelope_flags(False, False, "2.8.0-beta", "2.9.0-rc1")
+    assert "b" not in flags and "r" not in flags and flags == "n2.8.0u2.9.0"
+    assert wow_addons._envelope_flags(True, True, None, None) == "rb"
+    assert wow_addons._envelope_flags(False, False, None, None) == "-"

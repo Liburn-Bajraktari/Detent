@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import pytest
+
 import discord_ipc
 import lock_monitor
 
@@ -180,3 +182,171 @@ def test_start_with_windows_is_the_run_value_install_ps1_writes(monkeypatch, tmp
     assert server._autostart(False) is False                  # already off
     monkeypatch.setattr(server, "get_os_target", lambda: "linux")
     assert server._autostart() is None
+
+
+# ── Audit #6 / H5: the single-instance guard ──────────────────────────────────
+
+import os
+
+import desktop
+import security
+
+
+class _Kernel32:
+    def __init__(self, err, handle=1):
+        self.err, self.handle, self.names = err, handle, []
+
+    def CreateMutexW(self, attrs, owner, name):
+        self.names.append(name)
+        _Kernel32.last = self.err
+        return self.handle
+
+
+def test_the_mutex_is_per_session_and_only_already_exists_means_running(tmp_path, monkeypatch):
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: _Kernel32.last, raising=False)
+    woken = []
+    wake = lambda port, data_dir: woken.append(port)
+    k = _Kernel32(183)                                         # ERROR_ALREADY_EXISTS
+    assert desktop._windows_single_instance(8888, str(tmp_path), kernel32=k, wake=wake) is False
+    assert k.names == ["Local\\TouchDashboard_Mutex_8888"] and woken == [8888]
+    woken.clear()
+    # Access denied: someone else's object of that name; not our running app.
+    assert desktop._windows_single_instance(8888, str(tmp_path), kernel32=_Kernel32(5, handle=0), wake=wake) is True
+    assert woken == []
+    assert desktop._windows_single_instance(8888, str(tmp_path), kernel32=_Kernel32(0), wake=wake) is True
+
+
+def test_the_installer_waits_for_the_same_mutex():
+    iss = (Path(__file__).resolve().parent.parent / "packaging" / "windows" / "Detent.iss").read_text(encoding="utf-8")
+    assert "'Local\\TouchDashboard_Mutex_8888'" in iss and "Global\\TouchDashboard_Mutex" not in iss
+
+
+def test_waking_the_running_app_skips_proxies_and_grants_focus_only_to_it(tmp_path, monkeypatch):
+    security.write_private(os.path.join(str(tmp_path), security.LOCAL_TOKEN_FILE), "tok")
+    security.write_private(os.path.join(str(tmp_path), "instance_8888.pid"), "4321")
+    handlers, granted, sent = [], [], []
+
+    class Opener:
+        def open(self, req, timeout):
+            sent.append(req)
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *h: handlers.extend(h) or Opener())
+    monkeypatch.setattr(desktop, "_allow_foreground", lambda pid: granted.append(pid))
+    for platform in ("linux", "win32"):
+        handlers.clear()
+        monkeypatch.setattr(desktop.sys, "platform", platform)
+        desktop._wake_existing_instance(8888, str(tmp_path))
+        assert any(isinstance(h, urllib.request.ProxyHandler) and h.proxies == {} for h in handlers), platform
+    assert granted == [4321]                                   # never ASFW_ANY (-1)
+    assert sent[-1].headers["Authorization"] == "Bearer tok"
+
+
+def test_a_second_instance_does_not_truncate_the_lockfile(tmp_path):
+    if not sys.platform.startswith("linux"):
+        return
+    import fcntl
+    path = tmp_path / "server_8888.lock"
+    held = open(path, "a+")
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    held.write("999")
+    held.flush()
+    try:
+        assert desktop._acquire_linux_lock(str(tmp_path), 8888) is False
+        assert path.read_text() == "999"
+    finally:
+        held.close()
+
+
+# ── The tray's Show / Hide label follows the window ──────────────────────────
+
+class _Icon:
+    def __init__(self):
+        self.updates = 0
+
+    def update_menu(self):
+        self.updates += 1
+
+
+def test_the_tray_menu_is_redrawn_on_every_visibility_change():
+    shown, hidden = [], []
+    tray = desktop.TrayManager(icon_path="", local_ip="x", show_fn=lambda: shown.append(1),
+                               hide_fn=lambda: hidden.append(1), quit_fn=lambda: None)
+    tray._icon = _Icon()
+    label = lambda: "Hide Dashboard" if tray._visible else "Show Dashboard"
+    tray.set_visible(False)
+    assert tray._icon.updates == 1 and label() == "Show Dashboard"
+    tray.show_window()
+    assert tray._icon.updates == 2 and label() == "Hide Dashboard"
+    tray._toggle()
+    assert tray._icon.updates == 3 and hidden and label() == "Show Dashboard"
+    tray._toggle()
+    assert tray._icon.updates == 4 and len(shown) == 2
+
+
+def test_closing_to_the_tray_tells_the_tray():
+    tray = desktop.TrayManager(icon_path="", local_ip="x", show_fn=lambda: None, hide_fn=lambda: None,
+                               quit_fn=lambda: None)
+    tray._icon = _Icon()
+
+    class Win:
+        def hide(self):
+            pass
+    api = desktop.DesktopApi(local_ip="x", quit_fn=lambda: None)
+    api._bind(Win(), tray)
+    api.close()
+    assert tray._visible is False and tray._icon.updates == 1
+
+
+# ── H8: the battery file, registry commands and PowerShell ───────────────────
+
+import server  # noqa: E402
+
+
+def test_the_battery_file_needs_a_temp_folder_and_a_sane_number(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "win_battery", None)
+    monkeypatch.setenv("TEMP", "")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "g502_battery.txt").write_text("73")
+    assert server._read_batt_windows()["pct"] is None              # never the working folder
+    monkeypatch.setenv("TEMP", str(tmp_path))
+    assert server._read_batt_windows()["pct"] == 73.0
+    for bad in ("nan", "inf", "-5", "250", "7" * 500):
+        (tmp_path / "g502_battery.txt").write_text(bad)
+        assert server._read_batt_windows()["pct"] is None, bad
+
+
+def test_registry_commands_give_the_whole_program_path(tmp_path):
+    exe = tmp_path / "Program Files" / "App" / "app.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ")
+    assert server._registry_exe(f'"{exe}" --url -- "%1"') == str(exe)
+    assert server._registry_exe(f"{exe} -osint -url %1") == str(exe)          # unquoted, with spaces
+    assert server._registry_exe("app.exe %1") is None                         # not a full path
+    assert server._registry_exe(f'"{tmp_path}/missing.exe"') is None
+    assert server._registry_exe("") is None
+
+
+def test_powershell_is_named_by_its_full_path(monkeypatch):
+    import macro_system
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    assert macro_system.powershell_exe().lower() == r"c:\windows\system32\windowspowershell\v1.0\powershell.exe"
+    monkeypatch.setattr(server, "FROZEN", False)
+    monkeypatch.setattr(server, "get_os_target", lambda: "windows")
+    assert server._installer_argv("x.ps1")[0] == macro_system.powershell_exe()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the session bus")
+def test_only_screen_lockers_may_say_the_screen_locked():
+    """H6: with no sender any program on the session bus could lock or unlock the tablets."""
+    calls = []
+
+    class Bus:
+        def add_signal_receiver(self, **kw):
+            calls.append(kw)
+
+    mon = lock_monitor.LinuxLockMonitor.__new__(lock_monitor.LinuxLockMonitor)
+    mon._session_bus = Bus()
+    mon._subscribe_screensaver()
+    assert calls and all(c["bus_name"] in lock_monitor.SCREENSAVER_SENDERS for c in calls)
+    assert "org.freedesktop.ScreenSaver" in {c["bus_name"] for c in calls}

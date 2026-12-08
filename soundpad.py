@@ -30,6 +30,8 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
+import winpipe
+
 logger = logging.getLogger(__name__)
 
 PIPE = r"\\.\pipe\sp_remote_control"
@@ -38,6 +40,12 @@ TIMEOUT_S = 2.0       # a reply must start within this
 QUIET_S = 0.05        # and has ended once nothing more comes for this long (R-200 ends at once)
 POLL_S = 0.002        # how often the pipe is looked at while a reply is due
 START_WAIT_S = 8.0    # Soundpad, started from here, has this long to open its pipe
+MAX_REPLY_BYTES = 4 * 1024 * 1024   # a sound list of thousands is well under this (audit #26)
+TOTAL_S = max(TIMEOUT_S * 3, 6.0)   # a whole reply, however it trickles in
+
+
+class ReplyTooLong(OSError):
+    """More than MAX_REPLY_BYTES: not Soundpad, or a broken one. Not asked again."""
 
 
 class SoundpadError(Exception):
@@ -70,8 +78,9 @@ def parse_soundlist(xml: str) -> list[dict]:
 
 
 def _quoted(text: str) -> str:
-    if '"' in text or "\n" in text:
-        raise ValueError("Soundpad takes no quotes or line breaks in a text argument")
+    # No control character at all (\r, NUL…): each could end the command early (H10).
+    if '"' in text or any(ord(c) < 32 or ord(c) == 127 for c in text):
+        raise ValueError("Soundpad takes no quotes or control characters in a text argument")
     return f'"{text}"'
 
 
@@ -100,24 +109,31 @@ class Soundpad:
         if n is None:
             raise ConnectionError("Soundpad closed its pipe")
         if n:
-            self._pipe.read(n)
+            self._pipe.read(min(n, MAX_REPLY_BYTES))
 
     def _read(self, until: str | None) -> str:
-        deadline = self._clock() + TIMEOUT_S
+        start = self._clock()
+        deadline, total = start + TIMEOUT_S, start + TOTAL_S
         out = bytearray()
         quiet = None
+        end = until.encode() if until else b"R-200"
         while True:
             n = self._waiting(self._pipe)
             if n is None:
                 raise ConnectionError("Soundpad closed its pipe")
             if n:
-                out += self._pipe.read(n)
+                out += self._pipe.read(min(n, MAX_REPLY_BYTES + 1 - len(out)))
+                if len(out) > MAX_REPLY_BYTES:
+                    raise ReplyTooLong("Soundpad's reply is too long")
+                if self._clock() >= total:
+                    raise TimeoutError("Soundpad's reply did not end")
                 quiet = self._clock() + QUIET_S
                 # A pad press is answered R-200: waiting QUIET_S for more after
                 # it made every sound start 50 ms late. Anything else (an error
-                # and its words, a Get's value) may still be coming.
-                text = out.rstrip(b"\0 \t\r\n")
-                done = text.endswith(until.encode()) if until else text == b"R-200"
+                # and its words, a Get's value) may still be coming. Only the
+                # tail is looked at: the whole reply was copied each time.
+                text = bytes(out[-(len(end) + 64):]).rstrip(b"\0 \t\r\n")
+                done = text.endswith(end) if until else (len(out) <= len(end) + 64 and text == end)
                 if done:
                     break
                 continue
@@ -141,7 +157,7 @@ class Soundpad:
                     self._pipe.write(command.encode("utf-8"))
                     self._pipe.flush()
                     return self._read(until)
-                except TimeoutError:            # it hangs: asking again would only wait as long again
+                except (TimeoutError, ReplyTooLong):   # it hangs: asking again would only wait as long again
                     self._close()
                     raise
                 except OSError:
@@ -210,7 +226,8 @@ class Soundpad:
 def _open_pipe():
     if not sys.platform.startswith("win"):
         raise FileNotFoundError("Soundpad runs on Windows")
-    return open(PIPE, "r+b", buffering=0)
+    # Anonymous, and only a pipe this user's Soundpad serves (audit #5).
+    return winpipe.open_pipe(PIPE)
 
 
 def _pipe_waiting(pipe) -> int | None:
@@ -240,19 +257,28 @@ def _steam_libraries() -> list[str]:
 
 
 def find_exe() -> str | None:
-    """Soundpad.exe: the one running, else a Steam library's, else its own installer's folder."""
-    try:
-        import psutil
-        for p in psutil.process_iter(["name", "exe"]):
-            if (p.info.get("name") or "").lower() == EXE and p.info.get("exe"):
-                return p.info["exe"]
-    except ImportError:
-        pass
-    candidates = [os.path.join(lib, "steamapps", "common", "Soundpad", "Soundpad.exe") for lib in _steam_libraries()]
+    """Soundpad.exe from where it is installed: Program Files first (only an
+    administrator writes there), then Steam's libraries. A running copy is
+    preferred only when it is one of those files: a process called
+    soundpad.exe may be anyone's program from anywhere (audit #7)."""
+    candidates = []
     for env in ("ProgramFiles", "ProgramFiles(x86)"):
         if os.environ.get(env):
             candidates.append(os.path.join(os.environ[env], "Soundpad", "Soundpad.exe"))
-    return next((c for c in candidates if os.path.isfile(c)), None)
+    candidates += [os.path.join(lib, "steamapps", "common", "Soundpad", "Soundpad.exe") for lib in _steam_libraries()]
+    installed = [c for c in candidates if os.path.isfile(c)]
+    known = {os.path.normcase(os.path.abspath(c)): c for c in installed}
+    try:
+        import psutil
+        for p in psutil.process_iter(["name", "exe"]):
+            exe = p.info.get("exe")
+            if (p.info.get("name") or "").lower() == EXE and exe:
+                match = known.get(os.path.normcase(os.path.abspath(exe)))
+                if match:
+                    return match
+    except ImportError:
+        pass
+    return installed[0] if installed else None
 
 
 def play_pad(sp: Soundpad, pad: dict, speakers: bool = True, mic: bool = True) -> None:

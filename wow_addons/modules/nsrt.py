@@ -34,6 +34,8 @@ from wow_addons import AddonModule, Arg, Command, CommandError, Context, KeyTemp
 
 NOTE_FILE = "NorthernSkyRaidTools.lua"
 MAX_ENTRIES = 400          # per list
+MAX_NOTES = 64             # note-like strings offered from the SavedVariables file (audit #27)
+MAX_SPELLS = 64            # distinct spell ids looked up on Battle.net per note (H22)
 TEXT_MAX = 240
 PASTED_ID = "pasted"
 
@@ -70,22 +72,28 @@ def _text(value: str | None, max_len: int) -> str:
     return chat_text(_WOW_CODES.sub("", value or ""), max_len)
 
 
+_FIELD = re.compile(r"\s*([A-Za-z][A-Za-z0-9_]*)\s*:")
+
+
 def _fields(line: str) -> dict[str, str]:
     """key:value pairs of one line; keys lower case. text: takes the rest. A
-    line naming none of the note's fields ("Note: use a defensive") is text."""
+    line naming none of the note's fields ("Note: use a defensive") is text.
+    One pass with offsets: slicing the rest each time was quadratic (audit #27)."""
     out: dict[str, str] = {}
-    rest = line
-    while rest:
-        m = re.match(r"\s*([A-Za-z][A-Za-z0-9_]*)\s*:", rest)
+    pos, n = 0, len(line)
+    while pos < n:
+        m = _FIELD.match(line, pos)
         if not m:
             break
         key = m.group(1).lower()
-        rest = rest[m.end():]
+        pos = m.end()
         if key == "text":
-            out[key] = rest.strip()
+            out[key] = line[pos:].strip()
             break
-        value, _, rest = rest.partition(";")
-        out[key] = value.strip()
+        end = line.find(";", pos)
+        end = n if end < 0 else end
+        out[key] = line[pos:end].strip()
+        pos = end + 1
     return out if FIELDS & set(out) else {}
 
 
@@ -108,30 +116,38 @@ def _int(value: str | None) -> int | None:
 
 def parse_note(text: str) -> dict | None:
     """A note string → {encounterName, encounterId, difficulty, timed, notes};
-    None when no line reads as a WoWUtils entry (so a password on the
-    clipboard never shows as a note)."""
+    None unless at least one line is a timed reminder (a time and a text or a
+    spell): a header-like "Name:" or "EncounterID:" alone is not a note, so a
+    password block on the clipboard never shows as one (audit #9)."""
     if not isinstance(text, str):
         return None
     head: dict[str, Any] = {"encounterName": None, "encounterId": None, "difficulty": None}
     timed: list[dict] = []
     notes: list[dict] = []
     structured = False
+    spells: set[int] = set()
     for raw in text.replace("\r", "\n").split("\n"):
         line = raw.strip()
         if not line:
             continue
         f = _fields(line)
         if "encounterid" in f or ("name" in f and "time" not in f and "text" not in f):
-            structured = True
             head["encounterId"] = _int(f.get("encounterid")) or head["encounterId"]
             head["encounterName"] = _text(f.get("name"), 64) or head["encounterName"]
             head["difficulty"] = _text(f.get("difficulty"), 24) or head["difficulty"]
         t = _seconds(f["time"]) if "time" in f else None
         if t is not None:
-            structured = True
+            spell = _int(f.get("spellid"))
+            if "text" in f or spell:
+                structured = True
+            if spell and spell not in spells:
+                if len(spells) >= MAX_SPELLS:
+                    spell = None          # each spell is a Battle.net request (H22)
+                else:
+                    spells.add(spell)
             tags = [x for x in _TAG_SPLIT.split(f.get("tag", "")) if x][:16]
             timed.append({"t": t, "time": mmss(t), "phase": _int(f.get("ph") or f.get("phase")),
-                          "spell": _int(f.get("spellid")), "tags": [chat_text(x, 32) for x in tags],
+                          "spell": spell, "tags": [chat_text(x, 32) for x in tags],
                           "text": _text(f.get("text"), TEXT_MAX)})
         elif "encounterid" not in f and not ("name" in f and "text" not in f):
             body = f["text"] if "text" in f else (line if not f else "")
@@ -169,8 +185,8 @@ def load_saved_variables(text: str) -> dict:
         value = lua_unescape(m.group("val"))
         if key:
             keyed.append((key, value))
-        parsed = parse_note(value) if ":" in value else None
-        if parsed:
+        parsed = parse_note(value) if ":" in value and len(notes) < MAX_NOTES else None
+        if parsed and len(notes) < MAX_NOTES:
             name = parsed["encounterName"] or chat_text(key or "", 48) or f"Note {len(notes) + 1}"
             notes.append({"id": _note_id(key, i), "key": key, "name": name, "parsed": parsed})
     active = None

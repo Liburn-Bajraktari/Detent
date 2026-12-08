@@ -458,3 +458,13 @@ def test_a_write_is_owned_and_kept_out_of_clipboard_history(monkeypatch):
     assert all(fake.data[f] == b"\0\0\0\0" for f in private)       # history, cloud, managers: no
     assert fake.open_by is None and fake.windows == set()            # closed, its window gone
     assert clipboard._win_get() == "TDX 1a2b ünïcode"
+
+
+def test_the_beacon_does_not_count_while_another_window_is_in_front(monkeypatch):
+    """Audit #10: the box's beacon may stay painted after the user switched windows."""
+    monkeypatch.setattr(sw, "find_beacon", lambda rgb, width: 0)
+    api = Api()
+    s, _, _ = make(api)
+    assert s.beacon() is True
+    api.front_hwnd = 0x99
+    assert s.beacon() is False

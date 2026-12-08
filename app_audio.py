@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 import re
 import subprocess
 import sys
@@ -52,6 +53,16 @@ ICON_SIZES = ("256x256", "192x192", "128x128", "96x96", "64x64", "48x48")
 ICON_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")   # no slashes: names, not paths
 ICON_MAX_BYTES = 1 << 20
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _default_icon_dir() -> str:
+    """Windows' extracted program icons: this user's data folder, not %TEMP%,
+    where another process could swap them (H14). Linux reads theme icons in place."""
+    base = os.getenv("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "touch-dashboard", "icons")
+
+
+ICON_CACHE_DIR = _default_icon_dir()
 _ICON_CACHE_MAX = 256
 
 _icons: dict[str, str | None] = {}   # app id → icon file (None: looked, none found)
@@ -470,17 +481,37 @@ def _win_icon_png(exe: str, out: str, size: int = 48) -> bool:
 
 
 def _win_icon(aid: str, exes) -> str | None:
-    """The icon of the app's program, extracted once into this user's temp folder."""
-    import tempfile
+    """The icon of the app's program, extracted once into this user's data folder."""
     exe = next((e for e in exes or () if isinstance(e, str) and e.lower().endswith(".exe")), None)
     if not exe:
         return None
-    out = os.path.join(tempfile.gettempdir(), "touch-dashboard-icons", aid + ".png")
+    out = os.path.join(ICON_CACHE_DIR, aid + ".png")
     try:
         return out if _is_png(out) or _win_icon_png(exe, out) else None
     except (OSError, ValueError, AttributeError) as e:   # ctypes, Pillow: no icon is not an error
         logger.debug("app icon for %s: %s", aid, e)
         return None
+
+
+def icon_bytes(path: str) -> bytes | None:
+    """The icon to send, read again as it is sent: a regular file reached without
+    a symlink at its end, at most ICON_MAX_BYTES, a PNG (H14)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_BINARY", 0))
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > ICON_MAX_BYTES:
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read(ICON_MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return data if data.startswith(PNG_MAGIC) and len(data) <= ICON_MAX_BYTES else None
 
 
 def icon_path(aid: str, names=None) -> str | None:

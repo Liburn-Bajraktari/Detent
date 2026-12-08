@@ -29,6 +29,22 @@
     <meta name="color-scheme" content="dark light">
 
     <!-- Design tokens + saved theme, applied before first paint. See docs/DESIGN.md. -->
+    <script>
+        // Android app, first start after its page moved (audit #15): the old
+        // origins' localStorage (the PC's address, pairing tokens, theme), handed
+        // over once by the app, before anything here reads it.
+        (function () {
+            try {
+                if (!window.TDAndroid || !TDAndroid.takeStorage) return;
+                var raw = TDAndroid.takeStorage();
+                if (!raw) return;
+                var old = JSON.parse(raw);
+                Object.keys(old).forEach(function (k) {
+                    if (typeof old[k] === 'string' && localStorage.getItem(k) === null) localStorage.setItem(k, old[k]);
+                });
+            } catch (e) { /* start unpaired */ }
+        })();
+    </script>
     <script src="static/themes.js"></script>
 
     <style>
@@ -6395,6 +6411,8 @@
             <div class="pair-step-form">
                 <p class="modal-text">This device is not paired yet. Send a request, then allow it in Detent on
                     the PC.</p>
+                <p class="modal-text" id="pair-local-hint" hidden>On the PC itself? Use Detent's window, or
+                    its tray icon → Open in browser.</p>
                 <div class="form-group">
                     <label for="pair-name-input"><i data-lucide="tablet-smartphone"></i> Device name</label>
                     <input type="text" id="pair-name-input" maxlength="40" autocomplete="off" spellcheck="false">
@@ -6668,7 +6686,7 @@
 
                     <div class="auth-row">
                         <button class="btn btn-primary btn-pill" id="btn-spot-auth"
-                            onclick="goToServerPath('/spotify_login')">
+                            onclick="startSignIn('spotify')">
                             <svg aria-hidden="true"><use href="#icon-spotify" /></svg><span
                                 id="btn-spot-auth-label">Connect Spotify</span>
                         </button>
@@ -6798,7 +6816,7 @@
 
                     <div class="auth-row">
                         <button class="btn btn-primary btn-pill" id="bnet-sign-in" type="button"
-                            onclick="goToServerPath('/bnet_login')"><i data-lucide="log-in"></i>Sign in with
+                            onclick="startSignIn('bnet')"><i data-lucide="log-in"></i>Sign in with
                             Battle.net</button>
                         <span class="bnet-status" id="bnet-account-status"></span>
                         <button class="btn btn-danger btn-pill" id="bnet-sign-out" type="button" hidden
@@ -6889,6 +6907,19 @@
                     <p class="settings-sub">Tablets and browsers you allowed to use this dashboard. Removing one
                         disconnects it at once; it has to be paired and allowed again to come back.</p>
                     <div id="paired-devices-list"></div>
+                    <div class="setting-group">
+                        <div class="setting-row">
+                            <div>
+                                <label class="title" for="cfg-device-power">Power off from tablets</label>
+                                <label class="desc" for="cfg-device-power">Let paired devices open this PC's shut-down
+                                    prompt</label>
+                            </div>
+                            <label class="switch">
+                                <input type="checkbox" id="cfg-device-power">
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                    </div>
                     <div class="notice">
                         <i data-lucide="shield-check"></i>
                         <p>Settings, macros, soundboard pads, pairing and updates can only be changed here on the
@@ -7411,10 +7442,16 @@
             }
         }
         // Swap the icon inside `container` only when the name actually changes.
+        // Glyph names are lucide's: letters, digits and dashes. Anything else
+        // (a name from the server) becomes the plain box, never markup (audit #12).
+        const ICON_NAME = /^[a-z0-9-]{1,64}$/i;
         function setIcon(container, name) {
+            if (!ICON_NAME.test(String(name ?? ''))) name = 'box';
             if (!container || container.dataset.icon === name) return;
             container.dataset.icon = name;
-            container.innerHTML = `<i data-lucide="${name}"></i>`;
+            const i = document.createElement('i');
+            i.setAttribute('data-lucide', name);
+            container.replaceChildren(i);
             renderIcons(container);
         }
         function escapeHtml(value) {
@@ -7560,12 +7597,12 @@
             }
         }, 500);
 
-        // Register service worker properly (must be done via JS, not a <script> tag)
-        if ('serviceWorker' in navigator) {
-            navigator.serviceWorker.register('/static/sw.js', { scope: '/' })
-                .catch(function (e) {
-                    // SW registration failures are non-fatal (no offline support needed)
-                });
+        // No service worker (H16): the old do-nothing one is taken away where a
+        // browser still has it registered.
+        if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistrations) {
+            navigator.serviceWorker.getRegistrations()
+                .then(function (regs) { regs.forEach(function (r) { r.unregister(); }); })
+                .catch(function () { /* none */ });
         }
 
         try {
@@ -7644,8 +7681,9 @@
         let reconnectTimer = null;
 
         // Pairing: every socket proves itself before the server sends anything.
-        // The desktop window and a browser on the PC are "admin" by address;
-        // everything else sends the token it got when the PC allowed it, kept per PC.
+        // The desktop window and a browser on the PC opened through the tray are "admin"
+        // (loopback + an HttpOnly cookie from a one-time link); everything else sends the
+        // token it got when the PC allowed it, kept per PC.
         const WS_UNAUTHORIZED = 4401;
         const TOKEN_KEY_PREFIX = 'td_token@';
         const DEVICE_NAME_KEY = 'td_device_name';
@@ -7660,7 +7698,9 @@
         function storedToken() { return localStorage.getItem(tokenKey()) || ''; }
         function forgetToken() { localStorage.removeItem(tokenKey()); }
         // UI only: the server enforces every role check itself.
-        function isAdmin() { return myRole === 'admin' || myRole === 'legacy'; }
+        // A config_sync without auth_ok (a server from before pairing, or anything
+        // pretending to be one) never unlocks the PC's own controls (audit #12).
+        function isAdmin() { return myRole === 'admin'; }
 
         // The runtime cannot change during a page's life, and this is called per art update.
         let _isCapacitor = null;
@@ -7688,10 +7728,13 @@
             return rawIp.trim().replace(/^https?:\/\//, '').replace(/^wss?:\/\//, '').replace(/\/.*$/, '').replace(/:\d+$/, '');
         }
 
+        // The Android app's own page (http://appassets.androidplatform.net since
+        // v1.1.3; https or file:// before): served by the app, not by the PC.
+        const APP_BUNDLED_PAGE = location.hostname === 'appassets.androidplatform.net' || location.protocol !== 'http:';
+
         function getSocketHost(serverIp) {
-            // If it's a native app loading from file:// or capacitor://, use serverIp.
-            // If it's the thin client loading over HTTP, it can safely use location.host!
-            return (isCapacitorRuntime() && location.protocol !== 'http:') ? `${serverIp}:8888` : location.host;
+            // The app's bundled page talks to the PC at serverIp; a page the PC served uses location.host.
+            return (isCapacitorRuntime() && APP_BUNDLED_PAGE) ? `${serverIp}:8888` : location.host;
         }
 
         function closePendingSocket() {
@@ -8023,6 +8066,8 @@
             const input = document.getElementById('pair-name-input');
             if (!input.value) input.value = defaultDeviceName();
             document.getElementById('pair-change-pc-btn').style.display = isCapacitorRuntime() ? '' : 'none';
+            // A browser on the PC is the PC's own user only through a link from Detent (audit #1).
+            document.getElementById('pair-local-hint').hidden = !['127.0.0.1', 'localhost'].includes(location.hostname);
             document.getElementById('pair-modal').classList.add('active');
         }
 
@@ -8132,6 +8177,14 @@
                 window.pywebview.api.open_url(absTarget);
             } else {
                 window.location.href = target;
+            }
+        }
+
+        // Spotify / Battle.net sign-in: the server hands out a one-time link that
+        // starts it, so another program on the PC cannot start or finish one.
+        function startSignIn(provider) {
+            if (socket && socket.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({ type: 'oauth_link', data: { provider } }));
             }
         }
 
@@ -8442,6 +8495,17 @@
         let osTarget = 'windows';
         let isDiscordConnected = false;
         let currentDiscordAuthUrl = "";
+        // A URL from a message is used only when it is what it should be: https,
+        // that host, under that path (audit #13). Else "".
+        function allowedUrl(raw, host, pathPrefix) {
+            let u;
+            try { u = new URL(String(raw || '')); } catch (e) { return ''; }
+            if (u.protocol !== 'https:' || u.hostname !== host || u.username || u.password || u.port) return '';
+            return u.pathname.startsWith(pathPrefix) ? u.href : '';
+        }
+        const discordAuthUrl = (raw) => allowedUrl(raw, 'discord.com', '/oauth2/authorize');
+        const APK_RELEASES_URL = 'https://github.com/Liburn-Bajraktari/Detent/releases/latest';
+        const apkUrl = (raw) => allowedUrl(raw, 'github.com', '/Liburn-Bajraktari/Detent/releases/');
         let discordPanelVisible = false;
         let discordDisconnectCount = 0;
         let discordActiveSpeakers = [];
@@ -9319,7 +9383,7 @@
         function npLike() {
             const m = npMedia;
             if (m && m.like_signin) {
-                if (isAdmin()) goToServerPath('/spotify_login');
+                if (isAdmin()) startSignIn('spotify');
                 else tdNotice({
                     icon: 'heart', title: 'Sign in to Spotify on the PC',
                     text: 'On the PC, open Settings, Spotify, and choose Connect Spotify (or Enable the like key). The like key then works on every screen.',
@@ -9918,7 +9982,7 @@
 
             // An app from before self-update: signed with another key, so Android
             // installs the new one only after the old one is removed.
-            const url = d.update_apk_url || 'https://github.com/Liburn-Bajraktari/Detent/releases/latest';
+            const url = apkUrl(d.update_apk_url) || APK_RELEASES_URL;
             const safeUrl = escapeHtml(url);
             title.textContent = 'App update required';
             message.innerHTML = `This desktop version needs Android app ${escapeHtml(d.req_apk_version)} or newer; you have ${escapeHtml(installed)}.<br><br>`
@@ -10111,6 +10175,7 @@
                     document.getElementById('cfg-disc-vc').checked = c.disc_vc_enabled !== false;
                     document.getElementById('cfg-disc-sort-speakers').checked = c.disc_sort_speakers !== false;
                     document.getElementById('cfg-device-av').checked = c.device_av_controls !== false;
+                    document.getElementById('cfg-device-power').checked = c.device_power_off !== false;
                     // The PC can keep tablets off the camera and screen share keys.
                     const avAllowed = isAdmin() || c.device_av_controls !== false;
                     [dom.btnDiscCam, dom.btnDiscScreen].forEach(key => { if (key) key.disabled = !avAllowed; });
@@ -10232,6 +10297,12 @@
                 }
                 else if (msg.type === 'update_check') {
                     finishUpdateCheck(d);
+                }
+                else if (msg.type === 'oauth_link') {
+                    // Only a path on this server: never a URL from the message.
+                    if (d && typeof d.path === 'string' && /^\/(spotify|bnet)_login\?l=[A-Za-z0-9_-]+$/.test(d.path)) {
+                        goToServerPath(d.path);
+                    }
                 }
                 else if (msg.type === 'refused') {
                     console.warn('Server refused', d.action, d.reason);
@@ -10367,7 +10438,7 @@
             if (event.key === 'Enter') connectFromIpModal();
         });
 
-        if (isCapacitorRuntime() && location.protocol !== 'http:') {
+        if (isCapacitorRuntime() && APP_BUNDLED_PAGE) {
             const cachedIp = normalizeServerIp(localStorage.getItem(SERVER_IP_KEY));
             if (cachedIp) {
                 connectDashboardSocket(cachedIp);
@@ -11712,7 +11783,7 @@
         // from the dashboard so it stays current while Settings covers it.
         function updateServiceStatus(d) {
             if (d.discord && !(globalCfg && globalCfg.disc_enabled === false)) {
-                currentDiscordAuthUrl = d.discord.auth_url || "";
+                currentDiscordAuthUrl = discordAuthUrl(d.discord.auth_url);
                 isDiscordConnected = !!d.discord.connected;
 
                 if (d.discord.authorized) {
@@ -12245,7 +12316,7 @@
         function isKeyImage(v) { return /^(https?:\/\/|data:image\/)/i.test(v || ''); }
         function keyGlyphHtml(m) {
             const icon = m.icon_url || '';
-            if (icon.startsWith('lucide-')) return `<i data-lucide="${escapeHtml(icon.slice(7))}"></i>`;
+            if (icon.startsWith('lucide-')) return `<i data-lucide="${ICON_NAME.test(icon.slice(7)) ? icon.slice(7) : 'box'}"></i>`;
             if (m.type !== 'plugin' && isKeyImage(icon)) return `<img src="${escapeHtml(icon)}" alt="">`;
             const glyph = m.type === 'app' ? appGlyph({ name: m.display_name || '', exec: icon }) : 'box';
             return `<i data-lucide="${glyph}"></i>`;
@@ -12538,6 +12609,8 @@
             const box = document.getElementById('macro-preview-glyph');
             if (icon.startsWith('lucide-')) {
                 setIcon(box, icon.slice(7));
+            } else if (!isKeyImage(icon)) {
+                setIcon(box, 'box');                   // as the grid draws it: no image but https / data:image
             } else if (box.dataset.icon !== icon) {
                 box.dataset.icon = icon;
                 box.innerHTML = `<img src="${escapeHtml(icon)}" alt="">`;
@@ -12923,6 +12996,7 @@
             data.disc_vc_enabled = document.getElementById('cfg-disc-vc').checked;
             data.disc_sort_speakers = document.getElementById('cfg-disc-sort-speakers').checked;
             data.device_av_controls = document.getElementById('cfg-device-av').checked;
+            data.device_power_off = document.getElementById('cfg-device-power').checked;
             
             const normEnabled = document.getElementById('cfg-sb-norm-enable');
             if (normEnabled) data.sb_normalization_enabled = normEnabled.checked;

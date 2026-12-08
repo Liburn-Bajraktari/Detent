@@ -35,3 +35,16 @@ Scripts/
 
 # Local agent notes
 AGENTS.md
+
+# Secrets: never in the repository (H26)
+.env
+*.pem
+*.key
+*.jks
+*.p12
+paired_devices.json
+local_control.token
+admin_session.key
+spotify_token.json
+wow_characters.json
+android-release.properties

@@ -149,3 +149,57 @@ def test_phone_layout_never_reaches_the_tablet_or_the_desktop_window(width, heig
     """UI changes reach the tablet only through a new APK, so the phone layout
     must never apply to it, nor to the 1280 × 800 desktop window."""
     assert _matches(_phone_queries()[0], width, height) is phone
+
+
+# ── Audit #12: server data never becomes markup ───────────────────────────────
+
+WOW_JS = Path(__file__).resolve().parent.parent / "static" / "wow"
+
+
+def _function(script: str, name: str) -> str:
+    start = script.index(f"function {name}(")
+    return script[start:script.index("\n        }\n", start)]
+
+
+def test_set_icon_builds_the_element_and_takes_only_glyph_names():
+    body = _function(_script(), "setIcon")
+    assert "innerHTML" not in body and "createElement('i')" in body and "ICON_NAME.test" in body
+    assert re.search(r"const ICON_NAME = /\^\[a-z0-9-\]\{1,64\}\$/i;", _script())
+
+
+def test_the_macro_preview_shows_only_images_the_grid_would():
+    assert "isKeyImage(icon)" in _function(_script(), "updateMacroPreview")
+
+
+def test_a_config_sync_without_auth_ok_is_not_admin():
+    assert re.search(r"function isAdmin\(\) \{ return myRole === 'admin'; \}", _script())
+
+
+@pytest.mark.parametrize("path, raw", [
+    ("modules/game.js", r"\$\{r\.more\}"),
+    ("modules/game.js", r"\$\{v\[k\] \|\| 0\}"),
+    ("modules/game.js", r"\+\$\{c\.keystone\.level\}"),
+    ("modules/game.js", r"reduce\(\(a, b\) => a \+ b, 0\)"),
+    ("modules/game.js", r"\$\{word\}"),
+    ("modules/raid.js", r'value="\$\{s\.(pull_s|break_m)\}"'),
+    ("core.js", r'value="\$\{s\}"|Shift\+\$\{s\}'),
+    ("core.js", r'min="\$\{a\.lo\}"|max="\$\{a\.hi\}"|maxlength="\$\{a\.max_len'),
+    ("core.js", r"\$\{slot\}"),
+    ("core.js", r"querySelector\(`#\$\{id2\}`\)"),
+])
+def test_wow_page_numbers_and_names_are_coerced_or_escaped(path, raw):
+    assert not re.search(raw, (WOW_JS / path).read_text(encoding="utf-8")), raw
+
+
+def test_urls_from_messages_are_checked_before_use():
+    script = _script()
+    body = _function(script, "allowedUrl")
+    assert "new URL(" in body and "u.protocol !== 'https:'" in body and "u.hostname !== host" in body
+    assert "currentDiscordAuthUrl = discordAuthUrl(d.discord.auth_url);" in script
+    assert "const url = apkUrl(d.update_apk_url) || APK_RELEASES_URL;" in script
+    assert "d.discord.auth_url ||" not in script and "d.update_apk_url || 'https" not in script
+
+
+def test_no_service_worker_is_registered():
+    """H16: the do-nothing worker is gone; old registrations are removed."""
+    assert "serviceWorker.register(" not in _script() and "r.unregister()" in _script()

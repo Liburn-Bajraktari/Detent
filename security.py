@@ -3,8 +3,10 @@ security.py — Who may talk to the dashboard server.
 
 The server listens on the whole LAN, so every WebSocket client proves itself:
 
-  admin   loopback address + the dashboard's own origin (the desktop window,
-          a browser on the PC).
+  admin   loopback address + the dashboard's own origin + the admin cookie
+          (AdminSessions): the desktop window, or a browser on the PC opened
+          through the tray's "Open in browser". Loopback alone is shared with
+          every other OS user and local process.
   device  a token issued when the PC user approved a pairing request.
 
 This module holds the parts with no FastAPI dependency: the paired-device
@@ -38,21 +40,28 @@ DEVICE_NAME_MAX      = 40
 DEFAULT_DEVICE_NAME  = "Unnamed device"
 PAIR_TTL_S           = 60.0
 PAIR_RATE_WINDOW_S   = 60.0
-PAIR_RATE_MAX        = 5
+PAIR_RATE_MAX        = 10      # opened per rolling minute, from everyone
+PAIR_PER_IP_MAX      = 2       # ... and from one address (audit #22)
 LAN_REFRESH_S        = 30.0    # at most this often, re-read interface addresses for an unknown IP host
 MAX_PENDING_SOCKETS  = 32      # unauthenticated sockets open at once, from everyone
 MAX_PENDING_PER_IP   = 4       # ... and from one address
 
 PAIRED_DEVICES_FILE  = "paired_devices.json"
 LOCAL_TOKEN_FILE     = "local_control.token"
+ADMIN_KEY_FILE       = "admin_session.key"
+ADMIN_COOKIE         = "td_admin"
+ADMIN_SESSION_MAX_AGE_S = 30 * 24 * 3600   # the cookie's life; the desktop window gets a new one each start
+ADMIN_LAUNCH_TTL_S   = 120.0   # a one-time launch code (desktop window, tray's Open in browser)
+ADMIN_LAUNCH_MAX     = 16      # launch codes outstanding at once
 
-# The Android app loads its bundled page from file:///android_asset, and its
+# The Android app serves its bundled page at http://appassets.androidplatform.net
+# (v1.1.3, audit #15; the https name was a test build's and stays accepted). Older apps load it from file:///android_asset, and their
 # WebView sends "Origin: null" (seen from a real tablet; desktop Chrome with
 # file access on sends "file://"). Sandboxed iframes on any website send
 # "null" too, so it is accepted only from another device on the LAN whose
 # browser is an Android WebView (see origin_allowed), and never means admin.
 # file:// and the WebViewAssetLoader origin are accepted as they are.
-APK_ORIGINS = frozenset({"file://", "https://appassets.androidplatform.net"})
+APK_ORIGINS = frozenset({"file://", "http://appassets.androidplatform.net", "https://appassets.androidplatform.net"})
 # Android System WebView's user agent: "... (Linux; Android 14; <model>; wv) ...".
 # The app keeps WebView's own string (it only appends "TouchDashboard/<version>");
 # a web page cannot change this header.
@@ -216,9 +225,10 @@ class PendingPair:
 class PairingRequests:
     """Open requests, waiting for Allow / Deny on the PC.
 
-    One pending request per IP, at most PAIR_RATE_MAX opened per rolling
-    minute (across all IPs, so nobody can flood the PC with prompts), and each
-    expires after PAIR_TTL_S. Event-loop only: no locking.
+    One pending request per IP, at most PAIR_PER_IP_MAX opened per rolling
+    minute from one IP (opening and cancelling at once counts: one address
+    could otherwise use up everyone's limit) and PAIR_RATE_MAX from all of
+    them, and each expires after PAIR_TTL_S. Event-loop only: no locking.
     """
 
     def __init__(self, ttl: float = PAIR_TTL_S, rate_max: int = PAIR_RATE_MAX,
@@ -226,17 +236,17 @@ class PairingRequests:
                  clock: Callable[[], float] = time.monotonic) -> None:
         self.ttl, self.rate_max, self.window, self.clock = ttl, rate_max, window, clock
         self._pending: dict[str, PendingPair] = {}
-        self._opened: collections.deque[float] = collections.deque()
+        self._opened: collections.deque[tuple[float, str]] = collections.deque()
 
     def open(self, ip: str, name: str) -> PendingPair:
         now = self.clock()
-        while self._opened and now - self._opened[0] >= self.window:
+        while self._opened and now - self._opened[0][0] >= self.window:
             self._opened.popleft()
         if any(r.ip == ip for r in self._pending.values()):
             raise PairingRefused("busy")
-        if len(self._opened) >= self.rate_max:
+        if len(self._opened) >= self.rate_max or sum(1 for _, a in self._opened if a == ip) >= PAIR_PER_IP_MAX:
             raise PairingRefused("rate_limited")
-        self._opened.append(now)
+        self._opened.append((now, ip))
         req = PendingPair(id=secrets.token_hex(8), ip=ip, name=clean_device_name(name),
                           code=f"{secrets.randbelow(1_000_000):06d}", deadline=now + self.ttl,
                           decision=asyncio.get_running_loop().create_future())
@@ -368,6 +378,15 @@ class LocalControlToken:
     def check(self, presented: str) -> bool:
         return bool(self._token) and hmac.compare_digest(presented.encode(), self._token.encode())
 
+    def clear(self) -> None:
+        """At a clean exit: forget it, and remove the file if it is still ours."""
+        token, self._token = self._token, ""
+        if token and read_local_token(os.path.dirname(self.path)) == token:
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+
 
 def read_local_token(data_dir: str) -> str:
     """The running instance's control token, or "" if it has not written one."""
@@ -376,3 +395,86 @@ def read_local_token(data_dir: str) -> str:
             return f.read().strip()
     except OSError:
         return ""
+
+
+# ─── The PC's own user ─────────────────────────────────────────────────────────
+
+class AdminSessions:
+    """The admin role on /ws: a signed HttpOnly cookie, got through a one-time
+    launch code that only this process hands out (the desktop window's start
+    URL, the tray's Open in browser, the log in --server-only mode).
+
+    The cookie is `<issued>.<nonce>.<mac>`, HMAC-SHA256 under a key in a 0600
+    file, so it survives restarts (the desktop window reloads after an update)
+    without a session store. Deleting the key file signs every browser out.
+    """
+
+    def __init__(self, path: str, clock: Callable[[], float] = time.time,
+                 monotonic: Callable[[], float] = time.monotonic) -> None:
+        self.path = path
+        self.clock = clock
+        self.monotonic = monotonic
+        self._key = b""
+        self._launch: dict[str, float] = {}   # code -> expires (monotonic)
+        self._lock = threading.Lock()
+
+    def load(self) -> None:
+        """Read the key, or make one. Without it nobody is admin (fails closed)."""
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                key = bytes.fromhex(f.read().strip())
+            if len(key) >= 32:
+                self._key = key
+                return
+        except (OSError, ValueError):
+            pass
+        key = secrets.token_bytes(32)
+        try:
+            write_private(self.path, key.hex())
+        except OSError as e:
+            logger.error("Could not write %s: %s — the admin role is unavailable", self.path, e)
+            return
+        self._key = key
+
+    def mint_launch(self, ttl: float = ADMIN_LAUNCH_TTL_S) -> str:
+        code = secrets.token_urlsafe(TOKEN_BYTES)
+        now = self.monotonic()
+        with self._lock:
+            self._launch = {c: t for c, t in self._launch.items() if t > now}
+            while len(self._launch) >= ADMIN_LAUNCH_MAX:
+                self._launch.pop(next(iter(self._launch)))
+            self._launch[code] = now + ttl
+        return code
+
+    def redeem(self, code) -> bool:
+        """True once for a launch code this process minted, within its time."""
+        if not isinstance(code, str) or not code or len(code) > MAX_TOKEN_LEN:
+            return False
+        now = self.monotonic()
+        with self._lock:
+            for known in list(self._launch):
+                if hmac.compare_digest(known.encode(), code.encode()):
+                    expires = self._launch.pop(known)
+                    return expires > now
+        return False
+
+    def _mac(self, body: str) -> str:
+        return hmac.new(self._key, body.encode(), hashlib.sha256).hexdigest()
+
+    def cookie(self) -> str:
+        if not self._key:
+            raise RuntimeError("admin key not loaded")
+        body = f"{int(self.clock())}.{secrets.token_hex(8)}"
+        return f"{body}.{self._mac(body)}"
+
+    def check(self, value) -> bool:
+        if not self._key or not isinstance(value, str) or len(value) > MAX_TOKEN_LEN:
+            return False
+        body, _, mac = value.rpartition(".")
+        issued = body.split(".", 1)[0]
+        if not body or not issued.isdigit():
+            return False
+        if not hmac.compare_digest(mac.encode(), self._mac(body).encode()):
+            return False
+        age = self.clock() - int(issued)
+        return -60 <= age <= ADMIN_SESSION_MAX_AGE_S

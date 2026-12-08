@@ -174,6 +174,13 @@ MOMENTS = {"raid": SNAP, "key": KEY}
 moment = {"now": "raid"}
 
 
+@server._app.get("/demo/admin")
+async def demo_admin():
+    """The demo only (fictional data, a scratch HOME): make the renderer's browser the PC's user."""
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse(server.admin_launch_url())
+
+
 @server._app.get("/demo/moment/{name}")
 async def demo_moment(name: str):
     """The demo only: which moment the live link shows."""

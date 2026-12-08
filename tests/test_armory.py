@@ -301,3 +301,29 @@ def test_a_new_key_reads_the_character_again():
     assert a.configure("id", "secret") is True and a.refresh_due(who)
     a.refresh(who)
     assert a.character["sources"]["bnet"] == "ok" and a.configure("id", "secret") is False
+
+
+# ── H17 / H18: image hosts and character paths ────────────────────────────────
+
+def test_images_are_only_plain_https_urls_on_the_known_hosts():
+    from wow_addons import armory
+    ok = "https://render.worldofwarcraft.com/eu/character/x-avatar.jpg"
+    assert armory.image(ok) == ok
+    for bad in ("https://evil.example\\@render.worldofwarcraft.com/x.png",
+                "https://user:pw@render.worldofwarcraft.com/x.png",
+                "https://render.worldofwarcraft.com:8443/x.png",
+                "http://render.worldofwarcraft.com/x.png",
+                "https://render.worldofwarcraft.com/x\n.png"):
+        assert armory.image(bad) is None, bad
+
+
+def test_character_paths_cannot_climb_out(monkeypatch):
+    from wow_addons import armory
+    a = armory.Armory.__new__(armory.Armory)
+    asked = []
+    monkeypatch.setattr(a, "_bnet", lambda region, path, ns, key: asked.append(path) or (_ for _ in ()).throw(armory.ArmoryError("x")),
+                        raising=False)
+    for realm, name in (("..", "x"), ("a/b", "x"), ("silvermoon", "../../data/wow/token"), ("silvermoon", ".")):
+        with pytest.raises(armory.ArmoryError):
+            a._bnet_character("eu", realm, name, None)
+    assert all("/../" not in p and p.count("/") == 5 for p in asked), asked

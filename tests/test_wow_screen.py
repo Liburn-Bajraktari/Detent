@@ -80,3 +80,75 @@ def test_other_platforms_check_nothing(monkeypatch):
     monkeypatch.setattr(screen.sys, "platform", "darwin")
     assert isinstance(screen.for_platform(), NoScreen)
     assert NoScreen().keys_blocked() is False
+
+
+# ── Audit #10 / #11: the beacon counts only with WoW in front; WoW is a WoW process ──
+
+import struct
+
+import pytest
+
+
+class _X11(X11Screen):
+    """X11Screen over a fake display: windows {id: (title, pid)}, the active one."""
+
+    def __init__(self, windows, active, comm):
+        super().__init__()
+        self.windows, self.active, self.comm = windows, active, comm
+        self._root = 1
+
+    def _connect(self):
+        return True
+
+    def _prop(self, window, name, longs):
+        if window == self._root and name == "_NET_CLIENT_LIST":
+            return struct.pack(f"={len(self.windows)}I", *self.windows)
+        if window == self._root and name == "_NET_ACTIVE_WINDOW":
+            return struct.pack("=I", self.active)
+        title, pid = self.windows.get(window, ("", None))
+        if name in ("_NET_WM_NAME", "WM_NAME"):
+            return title.encode()
+        if name == "_NET_WM_PID":
+            return struct.pack("=I", pid) if pid else None
+        return None
+
+    def _size(self, window):
+        return (64, 64)
+
+    def _grab(self, window, x, y, width, height):
+        return b"\0" * width * height * 3
+
+
+@pytest.fixture
+def procs(monkeypatch):
+    comm = {}
+    monkeypatch.setattr(screen, "_process_name", lambda pid: comm.get(pid))
+    return comm
+
+
+def test_a_window_titled_world_of_warcraft_that_is_not_wow_is_ignored(procs):
+    procs.update({100: "xterm", 200: "wow.exe"})
+    fake = _X11({10: ("World of Warcraft", 100)}, active=10, comm=procs)
+    assert fake._find() == 0                      # a terminal named like WoW
+    fake = _X11({10: ("World of Warcraft", None)}, active=10, comm=procs)
+    assert fake._find() == 0                      # no pid at all
+    fake = _X11({10: ("World of Warcraft", 100), 11: ("World of Warcraft", 200)}, active=11, comm=procs)
+    assert fake._find() == 11
+    # A cached window whose pid changed (reused id) is looked up again.
+    fake.windows[11] = ("World of Warcraft", 100)
+    assert fake._find() == 0
+
+
+def test_the_beacon_does_not_count_while_another_window_is_in_front(procs, monkeypatch):
+    procs.update({200: "wow.exe"})
+    monkeypatch.setattr(screen, "find_beacon", lambda rgb, width: 0)      # the box shows its beacon
+    fake = _X11({11: ("World of Warcraft", 200), 12: ("editor", 300)}, active=11, comm=procs)
+    assert fake.beacon() is True
+    fake.active = 12
+    assert fake.beacon() is False
+
+
+def test_process_names_come_from_proc():
+    import os
+    assert screen._process_name(os.getpid()) is not None
+    assert screen._process_name(2 ** 30) is None

@@ -56,6 +56,8 @@ echo "Building Detent $VERSION (versionCode $VERSION_CODE)..."
 mkdir -p "$BUILD/assets/www"
 cp templates/index.html "$BUILD/assets/www/index.html"
 cp -r static "$BUILD/assets/www/"
+# The one-time page that carries localStorage over from file:// (MainActivity.MIGRATE_PAGE).
+cp android/assets/migrate.html "$BUILD/assets/migrate.html"
 sed -i "s/const APK_VERSION = \"dev\";/const APK_VERSION = \"$VERSION\";/" "$BUILD/assets/www/index.html"
 grep -q "const APK_VERSION = \"$VERSION\";" "$BUILD/assets/www/index.html" \
     || fail "could not stamp APK_VERSION into index.html"

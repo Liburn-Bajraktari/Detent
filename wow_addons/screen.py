@@ -84,6 +84,24 @@ def bgra_to_rgb(raw: bytes) -> bytes:
     return bytes(out)
 
 
+def _process_name(pid: int) -> str | None:
+    """A process's name as Wine leaves it (comm: "Wow.exe"), or its argv[0]'s, lower case."""
+    try:
+        with open(f"/proc/{int(pid)}/comm", encoding="utf-8", errors="replace") as f:
+            comm = f.read().strip().lower()
+    except (OSError, ValueError):
+        return None
+    if comm in PROCESSES:
+        return comm
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            argv0 = f.read().split(b"\0", 1)[0].decode("utf-8", "replace")
+    except OSError:
+        return comm
+    base = argv0.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base if base in PROCESSES else comm
+
+
 def wow_running() -> bool:
     """A WoW client among this user's processes (Wine names them after the .exe)."""
     try:
@@ -269,16 +287,30 @@ class X11Screen:
         raw = self._prop(window, "_NET_WM_NAME", 64) or self._prop(window, "WM_NAME", 64) or b""
         return raw.decode("utf-8", "replace")
 
+    def _is_wow(self, window: int) -> bool:
+        """WoW's title, and a WoW process behind it (_NET_WM_PID): any program
+        can call its window "World of Warcraft" (audit #11)."""
+        if self._title(window) not in TITLES:
+            return False
+        raw = self._prop(window, "_NET_WM_PID", 1)
+        if not raw or len(raw) < 4:
+            return False
+        return _process_name(struct.unpack("=I", raw[:4])[0]) in PROCESSES
+
     def _find(self) -> int:
-        if self._wow and self._title(self._wow) in TITLES:
+        if self._wow and self._is_wow(self._wow):
             return self._wow
         self._wow = 0
         data = self._prop(self._root, "_NET_CLIENT_LIST", 4096) or b""
         for w in struct.unpack(f"={len(data) // 4}I", data[:len(data) // 4 * 4]):
-            if self._title(w) in TITLES:
+            if self._is_wow(w):
                 self._wow = w
                 break
         return self._wow
+
+    def _active(self) -> int | None:
+        active = self._prop(self._root, "_NET_ACTIVE_WINDOW", 1)
+        return struct.unpack("=I", active[:4])[0] if active and len(active) >= 4 else None
 
     def _grab(self, window: int, x: int, y: int, width: int, height: int) -> bytes | None:
         """A rectangle of the window as RGB rows, or None (minimised, gone, outside)."""
@@ -318,10 +350,8 @@ class X11Screen:
                 wow = self._find()
                 if not wow:
                     return None if wow_running() else False
-                active = self._prop(self._root, "_NET_ACTIVE_WINDOW", 1)
-                if active is None or len(active) < 4:
-                    return None
-                return struct.unpack("=I", active[:4])[0] == wow
+                active = self._active()
+                return None if active is None else active == wow
             except (OSError, ValueError, struct.error):
                 logger.exception("Could not tell which window is in front")
                 self._drop()
@@ -339,7 +369,10 @@ class X11Screen:
                 if not size:
                     return None
                 rgb = self._grab(wow, 0, 0, size[0], CELL_PX)
-                return rgb is not None and find_beacon(rgb, size[0]) is not None
+                if rgb is None or find_beacon(rgb, size[0]) is None:
+                    return False
+                # Painted, but the keyboard is somewhere else: not the box (audit #10).
+                return self._active() == wow
             except (OSError, ValueError, struct.error):
                 logger.exception("Could not read WoW's window")
                 self._drop()

@@ -6,6 +6,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import pytest
 from fastapi.testclient import TestClient
 from unittest.mock import patch, AsyncMock, MagicMock
+import security
+import server
 from server import _app
 
 class _StubMonitor:
@@ -69,6 +71,11 @@ WS_URL = "ws://127.0.0.1:8888/ws"   # websocket_connect does not use base_url
 ADMIN_ORIGIN = {"origin": BASE_URL}
 
 
+def admin_headers(origin: str = BASE_URL) -> dict:
+    """The desktop window's handshake: its origin and the admin cookie (audit #1)."""
+    return {"origin": origin, "cookie": f"{security.ADMIN_COOKIE}={server.admin_sessions.cookie()}"}
+
+
 @pytest.fixture
 def client(mock_hardware):
     with TestClient(_app, base_url=BASE_URL, client=("127.0.0.1", 50000)) as c:
@@ -78,7 +85,7 @@ def client(mock_hardware):
 @contextlib.contextmanager
 def _admin_ws(client):
     """A WebSocket past the auth handshake; config_sync is the next message."""
-    with client.websocket_connect(WS_URL, headers=ADMIN_ORIGIN) as websocket:
+    with client.websocket_connect(WS_URL, headers=admin_headers()) as websocket:
         websocket.send_json({"type": "auth"})
         assert websocket.receive_json() == {"type": "auth_ok", "data": {"role": "admin", "device_id": "", "name": ""}}
         yield websocket
@@ -247,8 +254,8 @@ def test_router_unlinks_the_call_when_muted_and_keeps_the_loopback():
             server.config.update(original)
         return [c.args[0] for c in run.call_args_list]
 
-    assert route(True) == [["pw-link", "Dashboard-Soundboard:monitor_FL", "WEBRTC VoiceEngine:input_FL"]]
-    assert route(False) == [["pw-link", "-d", "Dashboard-Soundboard:monitor_FL", "WEBRTC VoiceEngine:input_FL"]]
+    assert route(True) == [["pw-link", "--", "Dashboard-Soundboard:monitor_FL", "WEBRTC VoiceEngine:input_FL"]]
+    assert route(False) == [["pw-link", "-d", "--", "Dashboard-Soundboard:monitor_FL", "WEBRTC VoiceEngine:input_FL"]]
 
 
 def test_set_theme_rejects_bad_values(client):
@@ -447,8 +454,8 @@ def test_screen_share_key_brings_discord_forward_to_start(client, sharing, broug
 
 
 @pytest.mark.parametrize("handler, launched", [
-    ("discord.desktop\n", ["gtk-launch", "discord.desktop"]),
-    ("com.discordapp.Discord.desktop\n", ["gtk-launch", "com.discordapp.Discord.desktop"]),
+    ("discord.desktop\n", ["gtk-launch", "--", "discord.desktop"]),
+    ("com.discordapp.Discord.desktop\n", ["gtk-launch", "--", "com.discordapp.Discord.desktop"]),
     ("", None),
 ])
 def test_bringing_discord_forward_opens_no_link(handler, launched):
@@ -507,7 +514,7 @@ def test_update_check_skips_drafts_and_prereleases():
     def release(tag, prerelease=False, draft=False):
         return {"tag_name": tag, "prerelease": prerelease, "draft": draft, "body": "",
                 "assets": [{"name": f"TouchDashboard-{tag}.apk",
-                            "browser_download_url": f"https://example.invalid/{tag}/TouchDashboard-{tag}.apk"}]}
+                            "browser_download_url": f"https://github.com/Liburn-Bajraktari/Detent/releases/download/{tag}/TouchDashboard-{tag}.apk"}]}
 
     listing = [release("v9.9.0", prerelease=True), release("v9.8.0", draft=True), release("v9.7.0")]
     saved = (server.update_available, server.latest_version, server.update_apk_url, server.update_notes)
@@ -530,7 +537,7 @@ def test_update_check_prefers_the_detent_apk():
 
     names = ["TouchDashboard-v9.7.0.apk", "Detent-v9.7.0.apk"]
     listing = [{"tag_name": "v9.7.0", "prerelease": False, "draft": False, "body": "",
-                "assets": [{"name": n, "browser_download_url": f"https://example.invalid/v9.7.0/{n}"} for n in names]}]
+                "assets": [{"name": n, "browser_download_url": f"https://github.com/Liburn-Bajraktari/Detent/releases/download/v9.7.0/{n}"} for n in names]}]
     saved = (server.update_available, server.latest_version, server.update_apk_url, server.update_notes)
     with patch("server.urllib.request.urlopen", return_value=io.BytesIO(json.dumps(listing).encode())):
         asyncio.run(server.check_for_updates())
@@ -706,3 +713,19 @@ def test_speedtest_reports_ping_live_speed_and_result():
     assert kinds.index("speedtest_intermediate") < kinds.index("speedtest_result")
     assert sent[-1] == {"type": "speedtest_result",
                         "data": {"down": 418.3, "up": 38.2, "ping": 12.4, "server": "Telekom, Pristina"}}
+
+
+# ── Audit #23: power off never blocks the server ──────────────────────────────
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the Linux prompts")
+def test_power_off_starts_the_prompt_without_waiting_for_it(monkeypatch):
+    import asyncio
+    started = []
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "KDE")
+    monkeypatch.setattr(server, "_last_power_off", float("-inf"), raising=False)
+    monkeypatch.setattr(server.subprocess, "run", MagicMock(side_effect=AssertionError("blocking run()")))
+    monkeypatch.setattr(server.subprocess, "Popen", lambda argv, **kw: started.append((argv, kw)))
+    asyncio.run(server._handle_action(MagicMock(), "sys_power_off"))
+    assert started and started[0][0][0] == "dbus-send" and started[0][1].get("start_new_session") is True
+    asyncio.run(server._handle_action(MagicMock(), "sys_power_off"))     # within the cooldown
+    assert len(started) == 1

@@ -115,6 +115,9 @@ def test_the_strip_and_the_beacon_are_read_from_the_window(wow, monkeypatch, via
     if page is None and via == "wgc":
         summary("WGC: the capture started but no frame was read")
     assert page is not None and page.payload == PAYLOAD.encode()
+    # The beacon counts only with WoW in front (audit #10), which a hosted
+    # runner may refuse a new window: this test is about the pixels.
+    monkeypatch.setattr(s._win32(), "foreground", lambda: s._hwnd)
     assert until(lambda: s.beacon() is True)
     wow.cmd("beacon 0")
     assert until(lambda: s.beacon() is False)

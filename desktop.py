@@ -14,6 +14,7 @@ import os
 import sys
 import threading
 import time
+import urllib.parse
 import webbrowser
 from typing import Callable
 
@@ -87,6 +88,15 @@ def _set_windows_icon(title: str, icon_path: str) -> None:
 
 # ─── Window API (exposed to JS as window.pywebview.api.*) ──────────────────────
 
+def _web_url(url) -> bool:
+    if not isinstance(url, str) or not url or len(url) > 4096 or url[0] == "-":
+        return False
+    if any(ord(c) < 33 or ord(c) == 127 for c in url) or "\\" in url:
+        return False
+    p = urllib.parse.urlsplit(url)
+    return p.scheme in ("http", "https") and bool(p.hostname)
+
+
 class DesktopApi:
     """
     Methods on this class are exposed to JS via window.pywebview.api.*.
@@ -95,7 +105,8 @@ class DesktopApi:
     methods can be called with .then() even if they return a plain value.
     """
 
-    def __init__(self, local_ip: str, quit_fn: Callable[[], None]) -> None:
+    def __init__(self, local_ip: str, quit_fn: Callable[[], None], port: int = 8888) -> None:
+        self._port = port
         self._local_ip = local_ip
         self._quit_fn = quit_fn
         self._minimize_to_tray = True
@@ -136,8 +147,28 @@ class DesktopApi:
     def get_local_ip(self) -> str:
         return self._local_ip
 
+    def _from_dashboard(self) -> bool:
+        """The window still shows this server's page (a page it was navigated
+        to must not reach the bridge's methods)."""
+        try:
+            url = self._window.get_current_url() if self._window else None
+        except Exception:                       # pywebview raises its own errors while loading
+            return False
+        if not isinstance(url, str):
+            return False
+        p = urllib.parse.urlsplit(url)
+        try:
+            port = p.port
+        except ValueError:
+            return False
+        return p.scheme == "http" and p.hostname in ("127.0.0.1", "localhost") and port == self._port
+
     def open_url(self, url: str) -> None:
-        """Open a URL in the system default browser."""
+        """Open a web link in the system default browser: http(s) only (audit #14).
+        A file:, javascript:, UNC path or program name would be run by the OS."""
+        if not (_web_url(url) and self._from_dashboard()):
+            logger.warning("open_url refused: %r", url if isinstance(url, str) else type(url).__name__)
+            return
         try:
             webbrowser.open(url)
         except Exception as exc:
@@ -164,7 +195,9 @@ class TrayManager:
         show_fn: Callable[[], None],
         hide_fn: Callable[[], None],
         quit_fn: Callable[[], None],
+        open_browser_fn: Callable[[], None] | None = None,
     ) -> None:
+        self._open_browser = open_browser_fn
         self._icon_path = icon_path
         self._local_ip = local_ip
         self._show = show_fn
@@ -173,13 +206,25 @@ class TrayManager:
         self._visible = True
         self._icon = None
 
+    def _refresh_menu(self) -> None:
+        """pystray draws a callable label once: redraw it, or the menu kept
+        saying "Hide Dashboard" with the window already in the tray."""
+        if self._icon is None:
+            return
+        try:
+            self._icon.update_menu()
+        except Exception as exc:            # a backend without dynamic menus
+            logger.debug("Tray menu update: %s", exc)
+
     def set_visible(self, visible: bool) -> None:
         """Update internal state when window is hidden/shown programmatically."""
         self._visible = visible
+        self._refresh_menu()
 
     def show_window(self) -> None:
         self._show()
         self._visible = True
+        self._refresh_menu()
 
     def _toggle(self) -> None:
         if self._visible:
@@ -188,6 +233,7 @@ class TrayManager:
         else:
             self._show()
             self._visible = True
+        self._refresh_menu()
 
     def _make_icon_image(self):
         from PIL import Image
@@ -208,6 +254,7 @@ class TrayManager:
         return pystray.Menu(
             # default: what a left click on the icon does (Windows)
             pystray.MenuItem(_toggle_label, lambda: self._toggle(), default=True),
+            *([pystray.MenuItem("Open in browser", lambda: self._open_browser())] if self._open_browser else []),
             pystray.MenuItem(f"IP: {self._local_ip}", None, enabled=False),
             pystray.MenuItem("Quit", lambda: self._quit()),
         )
@@ -260,14 +307,73 @@ def _acquire_linux_lock(data_dir: str, port: int) -> bool:
     global _lock_file_handle
     import fcntl
     lock_path = os.path.join(data_dir, f"server_{port}.lock")
+    handle = None
     try:
-        _lock_file_handle = open(lock_path, "w")
-        fcntl.flock(_lock_file_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _lock_file_handle.write(str(os.getpid()))
-        _lock_file_handle.flush()
+        # "a+", not "w": opening must not empty the running instance's pid
+        # before the lock says whether there is one (H5).
+        handle = open(lock_path, "a+")
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(os.getpid()))
+        handle.flush()
+        _lock_file_handle = handle
         return True
     except OSError:
+        if handle is not None:
+            handle.close()
         return False
+
+
+def _pid_file(data_dir: str, port: int) -> str:
+    return os.path.join(data_dir, f"instance_{port}.pid")
+
+
+def _write_pid(data_dir: str, port: int) -> None:
+    """The running instance's pid, 0600: a second instance hands focus to it only."""
+    import security
+    try:
+        security.write_private(_pid_file(data_dir, port), str(os.getpid()))
+    except OSError as exc:
+        logger.debug("pid file: %s", exc)
+
+
+def _allow_foreground(pid: int) -> None:
+    try:
+        import ctypes
+        ctypes.windll.user32.AllowSetForegroundWindow(int(pid))
+    except (OSError, AttributeError, ValueError):
+        pass
+
+
+def _windows_single_instance(port: int, data_dir: str, kernel32=None, wake=None) -> bool:
+    """True when this is the first instance in this logon session.
+
+    The Local namespace, not Global: Global is shared with every user on the PC, who could
+    make the name first and keep the app from starting (audit #6). Only
+    ERROR_ALREADY_EXISTS means our own app runs; ERROR_ACCESS_DENIED is someone
+    else's object, not an instance to wake (and send the control token to).
+    """
+    import ctypes
+    ERROR_ALREADY_EXISTS = 183
+    if kernel32 is None:
+        # use_last_error: ctypes may run other calls between CreateMutexW
+        # and a plain GetLastError, which then reads their error instead.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+    wake = wake or _wake_existing_instance
+    global _mutex_handle
+    _mutex_handle = kernel32.CreateMutexW(None, False, f"Local\\TouchDashboard_Mutex_{port}")
+    last_err = ctypes.get_last_error()
+    if last_err == ERROR_ALREADY_EXISTS and _mutex_handle:
+        wake(port, data_dir)
+        return False
+    if not _mutex_handle:
+        logger.warning("Single-instance mutex unavailable (error %d); starting anyway", last_err)
+    return True
+
+
+_mutex_handle = None
 
 
 def _wake_existing_instance(port: int, data_dir: str) -> None:
@@ -278,18 +384,18 @@ def _wake_existing_instance(port: int, data_dir: str) -> None:
     """
     import urllib.request
     import security
-    open_url = urllib.request.urlopen
     if sys.platform.startswith("win"):
         # This process was just started by the user, so it may bring a window
-        # to the front; the running one may not until it is handed that right.
+        # to the front; the running one may not until it is handed that right:
+        # handed to that process only (its 0600 pid file), never ASFW_ANY (audit #6).
         try:
-            import ctypes
-            ctypes.windll.user32.AllowSetForegroundWindow(-1)        # ASFW_ANY
-        except (OSError, AttributeError):
+            with open(_pid_file(data_dir, port), encoding="utf-8") as f:
+                _allow_foreground(int(f.read().strip()))
+        except (OSError, ValueError):
             pass
-        # urllib takes Windows' system proxy from the registry and, unlike
-        # Windows itself, sends 127.0.0.1 through it: go straight to this PC.
-        open_url = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+    # urllib takes a system proxy (Windows' registry, http_proxy on Linux) and
+    # sends 127.0.0.1 through it, token and all: go straight to this PC (H5).
+    open_url = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
     for _ in range(10):
         try:
             req = urllib.request.Request(
@@ -314,6 +420,7 @@ def launch_desktop(
     stop_server_fn: Callable,
     wait_server_fn: Callable[[int, float], bool],
     get_ip_fn: Callable[[], str],
+    admin_url_fn: Callable[[], str] | None = None,
     app_user_model_id: str = "TouchDashboard.TouchDashboard",
     background_color: str = "#000000",
 ) -> None:
@@ -330,6 +437,8 @@ def launch_desktop(
     stop_server_fn       : function() that signals uvicorn to exit
     wait_server_fn       : function(port, timeout) -> bool
     get_ip_fn            : function() -> LAN IP string
+    admin_url_fn         : function() -> a one-time loopback link that makes the
+                           browser opening it the PC's own user (admin cookie)
     app_user_model_id    : Windows AUMID for taskbar grouping
     background_color     : window fill shown before the page paints (the theme's ground)
     """
@@ -339,22 +448,14 @@ def launch_desktop(
 
     # ── Windows: single-instance via named mutex ───────────────────────────────
     if sys.platform.startswith("win"):
-        import ctypes
-        ERROR_ALREADY_EXISTS, ERROR_ACCESS_DENIED = 183, 5
-        mutex_name = f"Global\\TouchDashboard_Mutex_{port}"
         try:
-            # use_last_error: ctypes may run other calls between CreateMutexW
-            # and a plain GetLastError, which then reads their error instead.
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.CreateMutexW.restype = ctypes.c_void_p
-            _mutex = kernel32.CreateMutexW(None, False, mutex_name)
-            last_err = ctypes.get_last_error()
-            if last_err in (ERROR_ALREADY_EXISTS, ERROR_ACCESS_DENIED) or not _mutex:
-                _wake_existing_instance(port, data_dir)
-                os._exit(0)
-        except Exception as exc:
-            logger.warning("Mutex creation failed: %s. Assuming duplicate.", exc)
+            first = _windows_single_instance(port, data_dir)
+        except OSError as exc:
+            logger.warning("Single-instance mutex failed: %s; starting anyway", exc)
+            first = True
+        if not first:
             os._exit(0)
+        _write_pid(data_dir, port)
 
     # ── Linux: single-instance via lockfile ────────────────────────────────────
     elif sys.platform.startswith("linux"):
@@ -408,7 +509,7 @@ def launch_desktop(
         threading.Timer(1.0, lambda: os._exit(0)).start()
 
     # ── Build API and window ───────────────────────────────────────────────────
-    api = DesktopApi(local_ip=local_ip, quit_fn=_do_quit)
+    api = DesktopApi(local_ip=local_ip, quit_fn=_do_quit, port=port)
 
     # Windows: pywebview's easy_drag on Edge Chromium listens on the whole page,
     # so dragging a fader or a slider with the mouse moved the window. The
@@ -424,7 +525,7 @@ def launch_desktop(
     _window_title = f"Detent \u2014 {local_ip}"
     window = webview.create_window(
         title=_window_title,
-        url=f"http://127.0.0.1:{port}",
+        url=admin_url_fn() if admin_url_fn else f"http://127.0.0.1:{port}",
         js_api=api,
         width=1280,
         height=800,
@@ -445,6 +546,7 @@ def launch_desktop(
         show_fn=window.show,
         hide_fn=window.hide,
         quit_fn=_do_quit,
+        open_browser_fn=(lambda: webbrowser.open(admin_url_fn())) if admin_url_fn else None,
     )
     api._bind(window=window, tray=tray)
     _active_tray = tray

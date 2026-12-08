@@ -88,7 +88,7 @@ def test_added_characters_outlive_a_sign_out_and_a_new_sign_in(tmp_path):
 # ── over HTTP and the WebSocket ───────────────────────────────────────────────
 
 from test_integration import mock_hardware  # noqa: E402,F401
-from test_security import BASE_URL, _device, _paired_token, app  # noqa: E402,F401
+from test_security import BASE_URL, _device, _login, _paired_token, app  # noqa: E402,F401
 from test_integration import _receive_until  # noqa: E402
 from test_wow import wow  # noqa: E402,F401
 
@@ -97,8 +97,7 @@ import server  # noqa: E402
 
 def test_the_callback_needs_its_state_and_this_pc(app, tmp_path, monkeypatch):
     monkeypatch.setattr(server, "armory", make(tmp_path))
-    r = app.get("/bnet_login", follow_redirects=False)
-    state = parse_qs(urlparse(r.headers["location"]).query)["state"][0]
+    state = _login(app, "bnet", "/bnet_login")
     assert state.startswith(f"{server.origin_policy.port}.")
     assert app.get("/bnet_callback?code=x&state=8888.wrong").status_code in (400, 403)
     with patch.object(server.armory, "sign_in", wraps=server.armory.sign_in) as sign_in:

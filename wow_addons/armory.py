@@ -111,9 +111,16 @@ def image(url) -> str | None:
     """An https image on Blizzard's or Raider.IO's own hosts; anything else is dropped."""
     if not isinstance(url, str) or len(url) > 512:
         return None
+    # Python and the browser split some URLs differently ("https://a\\@b/"): no
+    # backslash, user info, port or control character at all (H17).
+    if "\\" in url or any(ord(c) < 33 or ord(c) == 127 for c in url):
+        return None
     try:
         p = urlparse(url)
+        port = p.port
     except ValueError:
+        return None
+    if p.username or p.password or port is not None:
         return None
     return url if p.scheme == "https" and p.hostname in IMAGE_HOSTS else None
 
@@ -281,7 +288,10 @@ class Armory:
         }
 
     def _bnet_character(self, region: str, realm: str, name: str, key: tuple[str, str] | None) -> dict:
-        path = f"/profile/wow/character/{quote(realm)}/{quote(name.lower())}"
+        # Each a single path segment: no "/" or "." / ".." walking the API with our token (H18).
+        if realm.strip() in ("", ".", "..") or name.strip() in ("", ".", ".."):
+            raise ArmoryError("not_found")
+        path = f"/profile/wow/character/{quote(realm, safe='')}/{quote(name.lower(), safe='')}"
         p = self._bnet(region, path, "profile", key)
         out = {
             "name": p.get("name"), "realm": _text(p.get("realm")), "realm_slug": (p.get("realm") or {}).get("slug"),

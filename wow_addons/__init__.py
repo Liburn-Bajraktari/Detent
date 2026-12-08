@@ -553,8 +553,22 @@ class Context:
 
 
 GENERAL_KEYS = ("modules", "character", "role", "role_auto", "region", "realm", "wow_path", "account",
-                "keybinds", "slash", "companion", "custom", "layout")
-ADMIN_ONLY_KEYS = frozenset({"wow_path", "account", "slash"})
+                "keybinds", "slash", "companion", "custom", "layout", "type_blind")
+# type_blind: type into whatever window is in front when that cannot be told
+# (a Wayland-native Wine): off unless the PC's user switches it on (audit #8).
+ADMIN_ONLY_KEYS = frozenset({"wow_path", "account", "slash", "type_blind"})
+
+
+def _envelope_flags(want_result: bool, load: bool, newer: str | None, released: str | None) -> str:
+    """The TD1 envelope's flags. The addon looks for "r" and "b" anywhere in
+    them, so a version carries only digits and dots: "2.8.0-beta" would have
+    read as both (H23)."""
+    def ver(v):
+        m = re.match(r"[0-9.]+", v or "")          # "2.9.0-rc1" → "2.9.0"
+        return m.group(0) if m else None
+    newer, released = ver(newer), ver(released)
+    return (("r" if want_result else "") + ("b" if load else "") + (f"n{newer}" if newer else "")
+            + (f"u{released}" if released else "")) or "-"
 
 
 class WowAddons:
@@ -649,6 +663,7 @@ class WowAddons:
         out["account"] = (account.strip() if isinstance(account, str) and ACCOUNT_RE.fullmatch(account.strip())
                           and ".." not in account else "")
         out["companion"] = raw.get("companion") is not False   # used once it is installed
+        out["type_blind"] = raw.get("type_blind") is True
 
         for mid, m in self.modules.items():
             sub = raw.get(mid) if isinstance(raw.get(mid), dict) else {}
@@ -1098,8 +1113,7 @@ class WowAddons:
             return
         if not self.keys_ready():
             raise CommandError("no_keyboard")
-        if self.screen.front() is False:
-            raise CommandError("not_front")
+        self._require_front()
         if self.screen.keys_blocked():
             raise CommandError("elevated")
         lines = self.lines(cmd, args)
@@ -1109,7 +1123,7 @@ class WowAddons:
         if slot:
             if self._use_companion():
                 self._load_slots()
-            self.send_keys(*SLOT_MODIFIERS, f"KEY_{slot}")
+            self._press(*SLOT_MODIFIERS, f"KEY_{slot}")
             return
         route = self.route(cmd)
         if route == "game" and not self._in_combat() and self._use_companion():
@@ -1117,7 +1131,7 @@ class WowAddons:
             if result == "loaded":
                 if not self._box_gone():                 # the chord would go to the box: nothing to press
                     raise CommandError("no_answer")
-                self.send_keys(*RUN_KEYS)
+                self._press(*RUN_KEYS)
                 return
             if result is None and self._answered:
                 raise CommandError(self._why)
@@ -1146,13 +1160,26 @@ class WowAddons:
             raise CommandError("no_check")
         if not self.keys_ready():
             raise CommandError("no_keyboard")
-        if self.screen.front() is False:
-            raise CommandError("not_front")
+        self._require_front()
         if self.screen.keys_blocked():
             raise CommandError("elevated")
         full = full or self._link_up()          # the live link has the rest: only bags and vault are left to read
         if self._companion(["/tdc full"] if full else [], want_result=full) is None:
             raise CommandError(self._why)
+
+    def _require_front(self) -> None:
+        """WoW must be known to be the window in front (audit #8): None, "cannot
+        be told", types only when the PC's user chose type_blind."""
+        front = self.screen.front()
+        if front is True or (front is None and self.settings().get("type_blind") is True):
+            return
+        raise CommandError("not_front")
+
+    def _press(self, *keys: str) -> None:
+        """A key or chord, only while WoW is still in front: the user may switch
+        windows between one key of a command and the next (audit #10)."""
+        self._require_front()
+        self.send_keys(*keys)
 
     def _chat(self, lines: list[str]) -> None:
         """Type each line into WoW's chat through the clipboard, then put the
@@ -1165,11 +1192,11 @@ class WowAddons:
                 if not self.clipboard.set_text(line):
                     raise CommandError("no_clipboard")
                 self.sleep(STEP_S)
-                self.send_keys("KEY_ENTER")
+                self._press("KEY_ENTER")
                 self.sleep(STEP_S)
-                self.send_keys("KEY_LEFTCTRL", "KEY_V")
+                self._press("KEY_LEFTCTRL", "KEY_V")
                 self.sleep(STEP_S)
-                self.send_keys("KEY_ENTER")
+                self._press("KEY_ENTER")
                 self.sleep(STEP_S)
         finally:
             if saved is not None:
@@ -1225,14 +1252,14 @@ class WowAddons:
             if not self.clipboard.set_text(f"TDX {nonce}"):
                 raise CommandError("no_clipboard")
             self.sleep(STEP_S)
-            self.send_keys(*FOCUS_KEYS)
+            self._press(*FOCUS_KEYS)
             if not self._box_open():
                 with self._lock:
                     if not self._answered:
                         self._quiet_until = self.clock() + QUIET_S
                 return None
             if not self._link_up():                 # the live link brings the state without it
-                self.send_keys("KEY_LEFTCTRL", "KEY_C")
+                self._press("KEY_LEFTCTRL", "KEY_C")
                 before = self._read_snapshot(None)
                 if before is None:
                     self._why = "no_answer"
@@ -1240,26 +1267,25 @@ class WowAddons:
                 self._took(before)
             newer = self._newer_installed()      # the companion says so in game, once a session
             released = self._newer_released()    # likewise: a newer one comes with the dashboard's update
-            flags = ("r" if want_result else "") + ("b" if load else "") + (f"n{newer}" if newer else "") \
-                + (f"u{released}" if released else "") or "-"
+            flags = _envelope_flags(want_result, load, newer, released)
             envelope = f"{ENVELOPE_TAG} {nonce} {flags} {_pct(chr(10).join(lines))}"
             if not self.clipboard.set_text(envelope):
                 raise CommandError("no_clipboard")
             self.sleep(STEP_S)
             if not self._box_open(0):
                 return None
-            self.send_keys("KEY_LEFTCTRL", "KEY_V")
+            self._press("KEY_LEFTCTRL", "KEY_V")
             self.sleep(STEP_S)
             if not self._box_open(0):
                 return None
-            self.send_keys("KEY_ENTER")
+            self._press("KEY_ENTER")
             if not want_result:
                 return ""
             self.sleep(STEP_S)
             self.clipboard.set_text(f"TDX {nonce}")
             if not self._box_open():
                 return ""
-            self.send_keys("KEY_LEFTCTRL", "KEY_C")
+            self._press("KEY_LEFTCTRL", "KEY_C")
             after = self._read_snapshot(nonce)
             if after is None:
                 return ""
@@ -1396,11 +1422,24 @@ class WowAddons:
             raise CommandError("no_folder")
         target = os.path.join(target_root, COMPANION)
         try:
+            # Never through a link (H19): the folder must be a real one, and each
+            # file is written beside its place and swapped in, which replaces a
+            # link instead of writing to wherever it points.
+            if os.path.islink(target):
+                raise OSError(f"{target} is a link")
             os.makedirs(target, exist_ok=True)
             for name in sorted(os.listdir(self.companion_dir)):
                 src = os.path.join(self.companion_dir, name)
                 if os.path.isfile(src) and name.endswith((".toc", ".lua", ".xml")):
-                    shutil.copyfile(src, os.path.join(target, name))
+                    dest = os.path.join(target, name)
+                    tmp = dest + ".td-new"
+                    if os.path.lexists(tmp):
+                        os.remove(tmp)
+                    with open(src, "rb") as fin:
+                        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
+                        with os.fdopen(fd, "wb") as fout:
+                            shutil.copyfileobj(fin, fout)
+                    os.replace(tmp, dest)
         except OSError as e:
             logger.warning("Could not install the WoW companion addon in %s: %s", target, e)
             raise CommandError("failed") from e

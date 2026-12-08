@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Detent</title>
+<!-- Opened once, by an app update that moved the dashboard off file:// (audit #15):
+     hands this origin's localStorage (the PC's address, pairing tokens, the theme)
+     to the app, which gives it to the new origin's page. -->
+<script>
+var o = {};
+try {
+    for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        o[k] = localStorage.getItem(k);
+    }
+} catch (e) { /* nothing to carry over */ }
+if (window.TDAndroid && TDAndroid.migrate) TDAndroid.migrate(JSON.stringify(o));
+</script>

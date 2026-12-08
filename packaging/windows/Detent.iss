@@ -72,13 +72,13 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 ; Port 8888 on private networks only, and only from the local subnet (as install.ps1)
-Filename: "{sys}\cmd.exe"; Parameters: "/c netsh advfirewall firewall delete rule name=""Touch Dashboard Backend"" >nul & netsh advfirewall firewall delete rule name=""Detent Backend"" >nul & netsh advfirewall firewall add rule name=""Detent Backend"" dir=in action=allow protocol=TCP localport=8888 profile=private remoteip=localsubnet"; Verb: runas; Flags: shellexec runhidden waituntilterminated; Tasks: firewall; Check: not WizardSilent; StatusMsg: "Opening port 8888 for your home network..."
+Filename: "{sys}\cmd.exe"; Parameters: "/c {sys}\netsh.exe advfirewall firewall delete rule name=""Touch Dashboard Backend"" >nul & {sys}\netsh.exe advfirewall firewall delete rule name=""Detent Backend"" >nul & {sys}\netsh.exe advfirewall firewall add rule name=""Detent Backend"" dir=in action=allow protocol=TCP localport=8888 profile=private remoteip=localsubnet"; Verb: runas; Flags: shellexec runhidden waituntilterminated; Tasks: firewall; Check: not WizardSilent; StatusMsg: "Opening port 8888 for your home network..."
 Filename: "{app}\Detent.exe"; Description: "Start Detent"; Flags: nowait postinstall skipifsilent
 ; An update from the app: it comes back by itself
 Filename: "{app}\Detent.exe"; Flags: nowait; Check: WizardSilent
 
 [UninstallRun]
-Filename: "{sys}\cmd.exe"; Parameters: "/c netsh advfirewall firewall delete rule name=""Detent Backend"" & netsh advfirewall firewall delete rule name=""Touch Dashboard Backend"""; Verb: runas; Flags: shellexec runhidden waituntilterminated; RunOnceId: "firewall"
+Filename: "{sys}\cmd.exe"; Parameters: "/c {sys}\netsh.exe advfirewall firewall delete rule name=""Detent Backend"" & {sys}\netsh.exe advfirewall firewall delete rule name=""Touch Dashboard Backend"""; Verb: runas; Flags: shellexec runhidden waituntilterminated; RunOnceId: "firewall"
 
 [Code]
 function OpenProcess(Access: Cardinal; Inherit: Boolean; Pid: Cardinal): THandle;
@@ -89,7 +89,7 @@ function CloseHandle(Handle: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
 
 const
-  RunningMutex = 'Global\TouchDashboard_Mutex_8888';   { held by the running app (desktop.py) }
+  RunningMutex = 'Local\TouchDashboard_Mutex_8888';   { held by the running app (desktop.py); per logon session }
 
 // An update from the app: wait for the app that started it to be gone, so its
 // files can be replaced. Then for any other copy still running (its mutex):

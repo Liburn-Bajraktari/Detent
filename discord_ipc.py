@@ -7,17 +7,22 @@ and exposes mute/deafen controls.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import re
 import logging
 import os
+import secrets
 import socket
+import stat
 import struct
 import sys
 import threading
 import time
 import uuid
 import urllib.parse
+
+import winpipe
 
 logger = logging.getLogger(__name__)
 
@@ -33,9 +38,32 @@ def _event_active(data: dict, legacy_key: str) -> bool:
 _TOKEN_IN_TEXT = re.compile(r"(access token:?\s*)[A-Za-z0-9._~+/-]{8,}", re.IGNORECASE)
 
 
+_TOKEN_FIELD = re.compile(r"""(['"]access_token['"]\s*:\s*['"])[^'"]*""")
+MAX_IPC_FRAME_BYTES = 1 << 20     # Discord's frames are a few KB; a bigger length is not Discord (audit #25)
+RECV_CHUNK = 65536
+
+
 def _redact(res) -> str:
-    """An IPC reply for the log, without the access token Discord echoes in errors."""
-    return _TOKEN_IN_TEXT.sub(r"\1<redacted>", str(res))
+    """An IPC message for the log, without the access token (ours, or echoed in errors)."""
+    return _TOKEN_FIELD.sub(r"\1<redacted>", _TOKEN_IN_TEXT.sub(r"\1<redacted>", str(res)))
+
+
+def _owned_socket(path: str) -> bool:
+    """A Unix socket made by this user: /tmp is everyone's, so a socket there
+    called discord-ipc-0 may be another user's (audit #4)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid()
+
+
+def _peer_uid(sock: socket.socket) -> int | None:
+    """The uid of the process at the other end (Linux SO_PEERCRED), None if unknown."""
+    if not hasattr(socket, "SO_PEERCRED"):
+        return None
+    creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    return struct.unpack("3i", creds)[1]
 
 
 class DiscordIPC:
@@ -55,6 +83,7 @@ class DiscordIPC:
         self._win_pipe = None              # open() file handle on Windows
         self._timeout = 2.0                # a message must start within this (the pipe's; sockets have their own)
         self._send_lock = threading.Lock()
+        self._auth_nonce = ""              # the AUTHORIZE we asked for (request_authorize)
 
         self.connected      = False
         self.running        = False
@@ -101,7 +130,7 @@ class DiscordIPC:
                     os.path.join(base, "app/dev.vencord.Vesktop", f"discord-ipc-{i}"),
                     os.path.join(base, "snap/discord/current", f"discord-ipc-{i}"),
                 ):
-                    if os.path.exists(candidate) and candidate not in found:
+                    if candidate not in found and _owned_socket(candidate):
                         found.append(candidate)
         return found
 
@@ -151,21 +180,34 @@ class DiscordIPC:
             time.sleep(0.05)
 
     def _sock_recv(self, length: int, first: bool = False) -> bytes:
-        buf = b""
+        """`length` bytes, or b"" (gone, or not all there by the deadline: one
+        timeout for the whole read, not per chunk, so a trickle cannot hold it)."""
+        buf = bytearray()
+        deadline = time.monotonic() + self._timeout
         while len(buf) < length:
+            want = min(RECV_CHUNK, length - len(buf))
             if sys.platform.startswith("win") and self._win_pipe:
-                chunk = self._pipe_read(length - len(buf), first=first and not buf)
+                chunk = self._pipe_read(want, first=first and not buf)
             elif self._sock:
-                chunk = self._sock.recv(length - len(buf))
+                if buf or not first:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return b""
+                    self._sock.settimeout(max(0.05, left))
+                chunk = self._sock.recv(want)
             else:
                 return b""
             if not chunk:
                 return b""
             buf += chunk
-        return buf
+            if len(buf) < length and time.monotonic() >= deadline:
+                return b""
+        if self._sock and (buf or not first):
+            self._sock.settimeout(self._timeout)
+        return bytes(buf)
 
     def send(self, opcode: int, payload: dict) -> None:
-        logger.debug(f"DISCORD SEND [{opcode}]: {payload}")
+        logger.debug("DISCORD SEND [%s]: %s", opcode, _redact(payload))
         data = json.dumps(payload).encode("utf-8")
         try:
             self._sock_send(struct.pack("<II", opcode, len(data)) + data)
@@ -178,11 +220,14 @@ class DiscordIPC:
             if not header or len(header) < 8:
                 return None
             _opcode, length = struct.unpack("<II", header)
+            if length > MAX_IPC_FRAME_BYTES:
+                logger.warning("Discord IPC frame of %d bytes refused", length)
+                return None
             payload = self._sock_recv(length)
             if not payload:
                 return None
             res = json.loads(payload.decode("utf-8"))
-            logger.debug(f"DISCORD RECV: {res}")
+            logger.debug("DISCORD RECV: %s", _redact(res))
             return res
         except socket.timeout:
             return {}
@@ -210,19 +255,24 @@ class DiscordIPC:
         for path in self._get_pipe_paths():
             try:
                 if sys.platform.startswith("win"):
-                    # Use binary mode with no buffering for reliable pipe I/O
-                    self._win_pipe = open(path, "r+b", buffering=0)
+                    # Anonymous, and only a pipe this user's Discord serves (audit #5).
+                    self._win_pipe = winpipe.open_pipe(path)
                     self._sock = None
                     self._timeout = 2.0
                 else:
                     self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    self._sock.connect(path)
                     self._sock.settimeout(2.0)
+                    self._timeout = 2.0
+                    self._sock.connect(path)
                     self._win_pipe = None
+                    uid = _peer_uid(self._sock)
+                    if uid is not None and uid != os.getuid():
+                        logger.warning("Discord socket %s is served by uid %d, not this user: skipped", path, uid)
+                        self._close_transport(); continue
 
                 self.send(0, {"v": 1, "client_id": self.client_id})
                 res = self.recv()
-                if not res:
+                if not res or res.get("evt") != "READY":
                     self._close_transport(); continue
 
                 if not self.access_token:
@@ -296,6 +346,21 @@ class DiscordIPC:
         except Exception as e:
             logger.error(f"Discord token exchange exception: {e}")
         return False
+
+    def request_authorize(self, scopes: list[str]) -> None:
+        """Ask Discord for its in-app consent; only its answer to this exact
+        request is exchanged for a token (audit #4: a code nobody asked for was)."""
+        self._auth_nonce = secrets.token_urlsafe(16)
+        self.send(1, {"cmd": "AUTHORIZE", "args": {"client_id": self.client_id, "scopes": scopes},
+                      "nonce": self._auth_nonce})
+
+    def _authorize_reply(self, nonce) -> bool:
+        """True once, for the reply to our AUTHORIZE."""
+        if not (self._auth_nonce and isinstance(nonce, str)
+                and hmac.compare_digest(nonce.encode(), self._auth_nonce.encode())):
+            return False
+        self._auth_nonce = ""
+        return True
 
     def _authenticate(self) -> None:
         self.send(1, {
@@ -376,8 +441,9 @@ class DiscordIPC:
             elif cmd == "GET_SELECTED_VOICE_CHANNEL":
                 logger.error(f"Discord IPC error: {_redact(res)}")
                 self._vc_pending = False
-            elif nonce == "AUTHORIZE_REQ":
-                logger.error(f"Discord IPC AUTHORIZE failed (restricted scopes?): {res}. Falling back to browser.")
+            elif self._authorize_reply(nonce):
+                logger.error("Discord IPC AUTHORIZE failed (restricted scopes?): %s. Falling back to browser.",
+                             _redact(res))
                 if self.on_auth_error:
                     self.on_auth_error(self.get_auth_url())
             else:
@@ -385,9 +451,12 @@ class DiscordIPC:
             return
 
         # Authorization via local IPC (in-app OAuth)
-        if cmd == "AUTHORIZE" and "code" in data:
-            if self.exchange_code(data["code"]):
-                self._authenticate()
+        if cmd == "AUTHORIZE":
+            if "code" in data and self._authorize_reply(nonce):
+                if self.exchange_code(data["code"]):
+                    self._authenticate()
+            else:
+                logger.warning("Discord IPC: an AUTHORIZE reply nobody asked for was ignored")
             return
 
         # Voice settings

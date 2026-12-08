@@ -262,3 +262,103 @@ def test_a_pad_soundpad_cannot_play_is_refused(monkeypatch):
     monkeypatch.setattr(server._soundpad_mod, "start", lambda s: False)    # and not installed
     with pytest.raises(ValueError, match="not running"):
         asyncio.run(server._play_clip({"uid": "p1", "id": "1"}, "soundpad"))
+
+
+# ── Audit #5 / #7 / #26 / H10 ─────────────────────────────────────────────────
+
+class _Endless:
+    """A pipe whose other end never stops talking."""
+    def __init__(self, clock, chunk, step):
+        self.clock, self.chunk, self.step, self.closed, self.read_total = clock, chunk, step, False, 0
+
+    def write(self, data):
+        pass
+
+    def flush(self):
+        pass
+
+    def read(self, n):
+        self.clock.t += self.step
+        self.read_total += n
+        return b"x" * n
+
+    def close(self):
+        self.closed = True
+
+
+def _endless(chunk, step):
+    clock = Clock()
+    pipe = _Endless(clock, chunk, step)
+    sp = Soundpad(opener=lambda: pipe, waiting=lambda p: None if p.closed else p.chunk, clock=clock, sleep=clock.sleep)
+    return sp, pipe
+
+
+def test_a_reply_that_never_ends_times_out_and_lets_go_of_the_lock():
+    sp, pipe = _endless(chunk=1, step=0.025)
+    with pytest.raises(TimeoutError):
+        sp.request("GetSoundlist()", until="</Soundlist>")
+    assert not sp._lock.locked() and pipe.closed
+
+
+def test_a_reply_past_the_size_cap_is_refused():
+    sp, pipe = _endless(chunk=1 << 20, step=0.0)
+    with pytest.raises(OSError):
+        sp.request("GetSoundlist()", until="</Soundlist>")
+    assert pipe.read_total <= soundpad.MAX_REPLY_BYTES + 2 * (1 << 20)   # the drain reads one chunk first
+    assert not sp._lock.locked()
+
+
+def test_text_arguments_take_no_control_characters():
+    for bad in ("a\rb", "a\0b", "a\tb", "a\x1bb", 'a"b', "a\nb"):
+        with pytest.raises(ValueError):
+            soundpad._quoted(bad)
+    assert soundpad._quoted("C:\\Sounds\\a b.mp3") == '"C:\\Sounds\\a b.mp3"'
+
+
+def _layout(tmp_path, monkeypatch, running=None):
+    pf, steam, public = tmp_path / "pf", tmp_path / "steamlib", tmp_path / "Users" / "Public"
+    for d in (pf / "Soundpad", steam / "steamapps" / "common" / "Soundpad", public):
+        d.mkdir(parents=True)
+    for exe in (pf / "Soundpad" / "Soundpad.exe", steam / "steamapps" / "common" / "Soundpad" / "Soundpad.exe",
+                public / "soundpad.exe"):
+        exe.write_bytes(b"MZ")
+    monkeypatch.setenv("ProgramFiles", str(pf))
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.setattr(soundpad, "_steam_libraries", lambda: [str(steam)])
+
+    class Proc:
+        def __init__(self, exe):
+            self.info = {"name": "soundpad.exe", "exe": exe}
+
+    import psutil
+    monkeypatch.setattr(psutil, "process_iter", lambda attrs=None: [Proc(str(running))] if running else [])
+    return pf, steam, public
+
+
+def test_a_running_soundpad_outside_its_install_folders_is_not_trusted(tmp_path, monkeypatch):
+    pf, steam, public = _layout(tmp_path, monkeypatch, running=tmp_path / "Users" / "Public" / "soundpad.exe")
+    assert soundpad.find_exe() == str(pf / "Soundpad" / "Soundpad.exe")
+
+
+def test_program_files_comes_before_steam_libraries(tmp_path, monkeypatch):
+    pf, steam, _ = _layout(tmp_path, monkeypatch)
+    assert soundpad.find_exe() == str(pf / "Soundpad" / "Soundpad.exe")
+    # A running copy from a known folder (Steam's) is still the one used.
+    steam_exe = steam / "steamapps" / "common" / "Soundpad" / "Soundpad.exe"
+    _layout(tmp_path / "b", monkeypatch, running=None)
+    pf2, steam2, _ = (tmp_path / "b" / "pf", tmp_path / "b" / "steamlib", None)
+    import psutil
+
+    class Proc:
+        info = {"name": "Soundpad.exe", "exe": str(steam2 / "steamapps" / "common" / "Soundpad" / "Soundpad.exe")}
+
+    monkeypatch.setattr(psutil, "process_iter", lambda attrs=None: [Proc()])
+    assert soundpad.find_exe() == Proc.info["exe"]
+    assert steam_exe.exists()
+
+
+def test_soundpads_pipe_is_opened_through_winpipe(monkeypatch):
+    opened = []
+    monkeypatch.setattr(soundpad.sys, "platform", "win32")
+    monkeypatch.setattr(soundpad.winpipe, "open_pipe", lambda p: opened.append(p) or "pipe")
+    assert soundpad._open_pipe() == "pipe" and opened == [soundpad.PIPE]
