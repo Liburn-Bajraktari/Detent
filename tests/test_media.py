@@ -833,7 +833,8 @@ FILE_PNG = b"\x89PNG\r\n\x1a\n" + bytes(200)
 
 
 def _file_art(path, id="f"):
-    return _p(id=id, title=f"T{id}", art="file://" + str(path))
+    path = Path(path)
+    return _p(id=id, title=f"T{id}", art=path.as_uri() if path.is_absolute() else "file://" + str(path))
 
 
 def test_a_file_cover_is_read_into_memory_and_served_as_what_it_is(tmp_path):

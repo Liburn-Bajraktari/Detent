@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 
 logger = logging.getLogger(__name__)
 
@@ -822,7 +823,8 @@ def resolve_art(p: dict) -> str:
         _art_wait["active"] = False
         return _data_cover(key, raw)
     if raw.startswith("file://"):
-        url = _file_cover(key, urllib.parse.unquote(urllib.parse.urlsplit(raw).path))
+        # url2pathname: "/C:/x" is C:\x on Windows; on Linux it only unquotes.
+        url = _file_cover(key, urllib.request.url2pathname(urllib.parse.urlsplit(raw).path))
         if url:
             _art_wait["active"] = False
             return url
