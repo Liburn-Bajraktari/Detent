@@ -1,4 +1,4 @@
-name: Auto Release & AUR Publish
+name: Auto Release
 
 on:
   push:
@@ -55,81 +55,6 @@ jobs:
                 throw e;
               }
             }
-
-  # ── Publish to AUR on version tag push ────────────────────────────────────────
-  # (audit #19) The tag is checked first and must be on main; the build user
-  # gets no sudo; the AUR key exists only in the last step, after makepkg ran
-  # the PKGBUILD; aur.archlinux.org is pinned, not learned from the network.
-  publish-aur:
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: read
-    container:
-      image: archlinux:base-devel
-    steps:
-      - name: Check the tag
-        run: |
-          if ! printf '%s' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "Not a release tag: $GITHUB_REF_NAME" >&2
-            exit 1
-          fi
-
-      - name: Install dependencies
-        run: pacman -Syu --noconfirm git openssh pacman-contrib
-
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
-        with:
-          fetch-depth: 0
-
-      - name: The tag is on main
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git fetch --no-tags origin main
-          git merge-base --is-ancestor HEAD origin/main
-
-      - name: Setup build user (makepkg cannot run as root)
-        run: |
-          useradd -m builduser
-          chown -R builduser:builduser .
-
-      - name: Update PKGBUILD version
-        run: |
-          VERSION=${GITHUB_REF_NAME#v}
-          sed -i "s/^pkgver=.*/pkgver=$VERSION/" PKGBUILD
-          sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
-
-      - name: Generate checksums and .SRCINFO
-        run: |
-          runuser -u builduser -- bash -c "updpkgsums"
-          runuser -u builduser -- bash -c "makepkg --printsrcinfo > .SRCINFO"
-
-      - name: Push to AUR
-        env:
-          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-        run: |
-          install -d -m 700 -o builduser -g builduser /home/builduser/.ssh
-          ( umask 077; printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > /home/builduser/.ssh/id_rsa )
-          # aur.archlinux.org's host keys (fingerprints as on ArchWiki's AUR page:
-          # ED25519 SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4,
-          # ECDSA SHA256:uTa/0PndEgPZTf76e1DFqXKJEXKsn7m9ivhLQtzGOCI,
-          # RSA SHA256:5s5cIyReIfNNVGRFdDbe3hdYiI5OelHGpw2rOUud3Q8).
-          cat > /home/builduser/.ssh/known_hosts <<'KNOWN'
-          aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN
-          aur.archlinux.org ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBLMiLrP8pVi5BFX2i3vepSUnpedeiewE5XptnUnau+ZoeUOPkpoCgZZuYfpaIQfhhJJI5qgnjJmr4hyJbe/zxow=
-          aur.archlinux.org ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDKF9vAFWdgm9Bi8uc+tYRBmXASBb5cB5iZsB7LOWWFeBrLp3r14w0/9S2vozjgqY5sJLDPONWoTTaVTbhe3vwO8CBKZTEt1AcWxuXNlRnk9FliR1/eNB9uz/7y1R0+c1Md+P98AJJSJWKN12nqIDIhjl2S1vOUvm7FNY43fU2knIhEbHybhwWeg+0wxpKwcAd/JeL5i92Uv03MYftOToUijd1pqyVFdJvQFhqD4v3M157jxS5FTOBrccAEjT+zYmFyD8WvKUa9vUclRddNllmBJdy4NyLB8SvVZULUPrP3QOlmzemeKracTlVOUG1wsDbxknF1BwSCU7CmU6UFP90kpWIyz66bP0bl67QAvlIc52Yix7pKJPbw85+zykvnfl2mdROsaT8p8R9nwCdFsBc9IiD0NhPEHcyHRwB8fokXTajk2QnGhL+zP5KnkmXnyQYOCUYo3EKMXIlVOVbPDgRYYT/XqvBuzq5S9rrU70KoI/S5lDnFfx/+lPLdtcnnEPk=
-          KNOWN
-          chown -R builduser:builduser /home/builduser/.ssh
-          runuser -u builduser -- git config --global user.name "GitHub Actions"
-          runuser -u builduser -- git config --global user.email "actions@github.com"
-          runuser -u builduser -- git -c core.sshCommand="ssh -o StrictHostKeyChecking=yes" \
-            clone ssh://aur@aur.archlinux.org/touch-dashboard.git /tmp/aur-repo
-          runuser -u builduser -- cp PKGBUILD .SRCINFO /tmp/aur-repo/
-          cd /tmp/aur-repo
-          runuser -u builduser -- git add PKGBUILD .SRCINFO
-          runuser -u builduser -- git commit -m "Release ${GITHUB_REF_NAME}" || true
-          runuser -u builduser -- git -c core.sshCommand="ssh -o StrictHostKeyChecking=yes" push origin master
-          rm -f /home/builduser/.ssh/id_rsa
 
   # ── The Windows app: built, started once, attached to the release ─────────────
   # release.sh uploads the other files and SHA256SUMS from the PC; this adds the
