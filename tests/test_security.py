@@ -1340,25 +1340,15 @@ def test_versions_and_tags_are_checked_before_use():
     steps = _steps()
     version = next(s for s in steps["auto-release"] if s.get("id") == "version")
     assert "COMMIT_MSG" in version["env"] and rule.replace("\\", "\\\\") in version["run"].replace("\\", "\\\\")
-    for job in ("publish-aur", "windows-app"):
+    for job in ("windows-app",):
         first = steps[job][0]
         assert first["name"] == "Check the tag" and rule in first["run"], job
-    names = [s.get("name") or s.get("uses") for s in steps["publish-aur"]]
-    assert names.index("Check the tag") < names.index("Update PKGBUILD version")
 
 
-def test_the_aur_job_keeps_its_key_late_and_its_host_pinned():
+def test_the_aur_job_is_removed_and_workflow_stays_hardened():
     text = WORKFLOW.read_text(encoding="utf-8")
     assert "NOPASSWD" not in text and "ssh-keyscan" not in text
-    steps = _steps()["publish-aur"]
-    names = [s.get("name") or s.get("uses") for s in steps]
-    with_key = [n for s, n in zip(steps, names) if "AUR_SSH_PRIVATE_KEY" in str(s)]
-    assert with_key == ["Push to AUR"] and names.index("Push to AUR") > names.index("Generate checksums and .SRCINFO")
-    push = steps[names.index("Push to AUR")]["run"]
-    assert "aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN" in push
-    assert "StrictHostKeyChecking=yes" in push
-    yaml = pytest.importorskip("yaml")
-    assert yaml.safe_load(text)["jobs"]["publish-aur"]["permissions"] == {"contents": "read"}
+    assert "publish-aur" not in text and "AUR_SSH_PRIVATE_KEY" not in text
 
 
 # ── Audit #20 / H15: the updater never goes back, never leaves https ──────────
