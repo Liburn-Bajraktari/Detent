@@ -51,7 +51,6 @@ Nothing is committed; the user commits. Do not delete the audit doc. `AGENTS.md`
 - v1.2.0 (2026-12-08, tag at 8fddeeb, with the APK; tablets must update): 9 assets, all OK against
   SHA256SUMS, Windows installer attached by CI, Codeberg mirror up. publish-aur failed at "Push to
   AUR" as every tag run does.
-- 14 Dec 2026: the `publish-aur` job was removed from `release.yml` (it never published: no `touch-dashboard` package exists on the AUR). The root `PKGBUILD` stays for local builds. The `AUR_SSH_PRIVATE_KEY` repository secret is now unused: delete it in GitHub → Settings → Secrets.
 - After the release, CI fixes on main (in the next release): 34c1858 (Windows: /proc test skipped,
   icons refuse a link via lstat), 1634ad3 (file:// covers via url2pathname). Tests CI green on
   Linux and Windows at 1634ad3 (Windows: 653 passed, 36 skipped).
