@@ -32,6 +32,10 @@ Nothing is committed; the user commits. Do not delete the audit doc. `AGENTS.md`
   cannot be told.
 
 ## Open / blockers
+- Fixed, not released (2026-12-19): tapping the WoW macro key on a touch screen also pressed the WoW
+  page's Break key (the tap's click landed on the page as it grew out of the key). `static/wow/core.js`
+  now swallows a click on the page whose pointer did not go down on it. Reaches tablets only with an APK
+  release. Checked in the capture rig (centre tap sends nothing; a real Break tap still sends).
 - Needs the user: signing key for SHA256SUMS (#20); PKCE (H4: spotipy's confidential flow has none,
   Battle.net/Discord support unverified); pinning Python deps / archlinux image / choco Inno Setup (H24).
 - Deferred on purpose: dropping `Origin: null` (H3) until old apps are gone; blocking top-level

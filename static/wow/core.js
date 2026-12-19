@@ -396,6 +396,7 @@
     }
 
     // ── the page ─────────────────────────────────────────────────────────
+    let downInside = false;   // a pointer went down on the page since it opened (see build)
     function build() {
         if (view) return;
         view = document.createElement('div');
@@ -431,6 +432,16 @@
         editEl.addEventListener('click', () => startEdit());
         view.querySelector('[data-act="done"]').addEventListener('click', () => endEdit(true));
         view.querySelector('[data-act="reset"]').addEventListener('click', resetLayout);
+        // A tap's click that did not start on the page is the tap that opened it:
+        // a finger's click is aimed where the finger lifts, and the page has grown
+        // under it by then (the WoW key's centre lies over Break). Swallow it.
+        // Keyboard clicks (detail 0) start nowhere and always pass.
+        view.addEventListener('pointerdown', () => { downInside = true; }, true);
+        view.addEventListener('click', (e) => {
+            const ours = downInside || e.detail === 0;
+            downInside = false;
+            if (!ours) { e.stopPropagation(); e.preventDefault(); }
+        }, true);
         view.addEventListener('keydown', (e) => {
             if (e.key !== 'Escape' || document.querySelector('.modal-overlay.active')) return;
             if (draft) endEdit(true); else close();
@@ -1124,6 +1135,7 @@
         build();
         if (isOpen) return;
         isOpen = true;
+        downInside = false;
         openKey = key || null;
         const r = ++run;
         // The desktop window's title bar stays above it.
